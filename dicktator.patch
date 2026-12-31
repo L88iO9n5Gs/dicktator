@@ -1,0 +1,1687 @@
+diff --git a/src-tauri/.gitignore b/src-tauri/.gitignore
+index c5fc3d193b2e6d2e8a0c3a21a695e9e680b78303..0b7035b5dec3aba8648690df701ce89e0a5bb065 100644
+--- a/src-tauri/.gitignore
++++ b/src-tauri/.gitignore
+@@ -11,3 +11,6 @@
+ # tauri.windows.conf.json on Windows, into /usr/lib/Handy (deb/rpm) via
+ # tauri.conf.json on Linux.
+ /transcribe-libs/
++
++# Build input for the optional TinyASR engine (see BUILD.md).
++/silero_vad.onnx.gz
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index b0612f71400fcdf1c565dcf0597c549deae753cc..47d8acf7c42954b51440c1d70cf93bcf3fb54a39 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -2470,6 +2470,7 @@ dependencies = [
+  "enigo",
+  "env_filter",
+  "ferrous-opencc",
++ "flate2",
+  "futures-util",
+  "gtk",
+  "gtk-layer-shell",
+@@ -2523,6 +2524,7 @@ dependencies = [
+  "tauri-plugin-updater",
+  "tauri-specta",
+  "tempfile",
++ "tinyasr",
+  "tokio",
+  "transcribe-cpp",
+  "webkit2gtk-sys",
+@@ -7078,6 +7080,12 @@ dependencies = [
+  "time-core",
+ ]
+ 
++[[package]]
++name = "tinyasr"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
++
+ [[package]]
+ name = "tinystr"
+ version = "0.8.2"
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 241ad73f22296042b358a59f773b361fef6d258a..e399e79ac82cf887f55a0b1e4d76012966dab01b 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -10,6 +10,10 @@ default-run = "handy"
+ [profile.dev]
+ incremental = true # Compile your binary in smaller steps.
+ 
++# Unoptimized SIMD inference can exceed the worker deadline in dev builds.
++[profile.dev.package.tinyasr]
++opt-level = 3
++
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [lib]
+@@ -24,7 +28,12 @@ tauri-build = { version = "2", features = [] }
+ serde_json = "1"
+ serde = { version = "1", features = ["derive"] }
+ 
++[features]
++tinyasr = ["dep:tinyasr", "dep:flate2"]
++
+ [dependencies]
++tinyasr = { version = "=0.1.0", optional = true }
++flate2 = { version = "1", optional = true }
+ once_cell = "1"
+ # The OS's preferred languages (macOS, Linux; Windows' fallback). Already
+ # pulled in by tauri-plugin-os.
+@@ -80,7 +89,7 @@ chrono = "0.4"
+ rusqlite = { version = "0.37", features = ["bundled"] }
+ sha2 = "0.10"
+ libc = "0.2"
+-# Every model runs through transcribe-cpp (GGUF/ggml, native backends).
++# The default build runs every model through transcribe-cpp (GGUF/ggml, native backends).
+ # Per-platform backend features are added in the target tables (Cargo unifies
+ # features, so `serde` here applies to every platform).
+ transcribe-cpp = { version = "0.6.0", default-features = false, features = [
+diff --git a/src-tauri/src/engine_supervisor/supervisor.rs b/src-tauri/src/engine_supervisor/supervisor.rs
+index 9fb195368017ff24a3cbffea5dc4cc6312ee76a4..78710744ad41aede61b3073c057bd03715d642ee 100644
+--- a/src-tauri/src/engine_supervisor/supervisor.rs
++++ b/src-tauri/src/engine_supervisor/supervisor.rs
+@@ -1633,6 +1633,42 @@ mod tests {
+         clip.repeat((secs * 16_000).div_ceil(clip.len()))
+     }
+ 
++    #[cfg(feature = "tinyasr")]
++    #[test]
++    #[ignore = "requires a TinyASR worker, .tzf.gz pack and matching speech WAV"]
++    fn tinyasr_preview_and_batch_after_cancel() {
++        let engine = EngineSupervisor::new(false);
++        let info = engine.load(spec().cpu()).unwrap();
++        assert!(info.capabilities.supports_streaming);
++        assert!(!info.on_gpu);
++        let pcm = test_pcm();
++        let (tx, rx) = mpsc::channel();
++        let stream = engine
++            .start_stream(Default::default(), Default::default(), move |p| {
++                if let Some(text) = p.text.filter(|t| !t.display().is_empty()) {
++                    let _ = tx.send(text.display());
++                }
++            })
++            .unwrap();
++        feed_paced(&stream, &pcm);
++        let preview = rx
++            .recv_timeout(Duration::from_secs(120))
++            .expect("live text before stop");
++        eprintln!("preview: {preview}");
++        engine.cancel();
++        assert!(matches!(stream.finalize(true), Err(EngineError::Cancelled)));
++        let empty = stream_all(&engine, &[0.0; 16000]).unwrap().unwrap();
++        assert!(empty.text.display().is_empty());
++        let result = stream_all(&engine, &pcm).unwrap().unwrap();
++        assert!(result.update.is_final);
++        assert!(result.text.tentative.is_empty());
++        assert!(!result.text.committed.is_empty());
++        assert_eq!(result.text.committed, result.text.full);
++        let batch = engine.transcribe(pcm, Default::default()).unwrap();
++        eprintln!("final: {} / batch: {}", result.text.full, batch.text);
++        assert!(!batch.text.is_empty());
++    }
++
+     /// Never two workers: a reload or unload has fully stopped the old
+     /// worker before anything else happens.
+     #[test]
+diff --git a/src-tauri/src/engine_supervisor/worker.rs b/src-tauri/src/engine_supervisor/worker.rs
+index 6cc24011138d6766d12138e608130dfb3ae28db9..87b207b16c2735c08c7a5a171adbad9be83f6341 100644
+--- a/src-tauri/src/engine_supervisor/worker.rs
++++ b/src-tauri/src/engine_supervisor/worker.rs
+@@ -19,6 +19,15 @@ use transcribe_cpp::{
+     Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session, Stream,
+ };
+ 
++#[cfg(feature = "tinyasr")]
++mod tinyasr;
++
++enum Engine {
++    Native(Session),
++    #[cfg(feature = "tinyasr")]
++    Tiny(Box<::tinyasr::Models>),
++}
++
+ /// Prefix on worker log lines so the parent can tell them apart from raw
+ /// native output (e.g. a `GGML_ASSERT` message right before an abort).
+ pub(super) const LOG_LINE_PREFIX: &str = "\u{1}";
+@@ -79,7 +88,7 @@ pub fn run() -> i32 {
+     );
+ 
+     let mut output = protocol_out;
+-    let mut session: Option<(Session, LoadedInfo)> = None;
++    let mut session: Option<(Engine, LoadedInfo)> = None;
+ 
+     while let Ok(Incoming { request, pcm }) = requests.recv() {
+         let finished_run = matches!(request, Request::Run { .. });
+@@ -113,7 +122,11 @@ pub fn run() -> i32 {
+                 }
+             }
+             Request::Run { options } => match session.as_mut() {
+-                Some((session, info)) => {
++                #[cfg(feature = "tinyasr")]
++                Some((Engine::Tiny(models), _)) => {
++                    Response::Transcript(tinyasr::run(models, &pcm, options.language.as_deref()))
++                }
++                Some((Engine::Native(session), info)) => {
+                     if inject_fault("run", info.on_gpu) {
+                         injected_backend_error()
+                     } else {
+@@ -126,7 +139,7 @@ pub fn run() -> i32 {
+                 None => not_loaded(),
+             },
+             Request::StreamBegin { run, stream } => match session.as_mut() {
+-                Some((session, info)) => match session.stream(&run, &stream) {
++                Some((engine, info)) => match engine.stream(&run, &stream) {
+                     Ok(stream) => {
+                         if write_message(&mut output, &Response::Ok, None).is_err() {
+                             return 1;
+@@ -192,8 +205,31 @@ fn exit_now(code: i32) -> ! {
+ }
+ 
+ /// Serve requests against an active stream until it is finalized or reset.
++enum ActiveStream<'a> {
++    Native(Stream<'a>),
++    #[cfg(feature = "tinyasr")]
++    Tiny(Box<tinyasr::Live<'a>>),
++}
++
++impl Engine {
++    fn stream(
++        &mut self,
++        run: &transcribe_cpp::RunOptions,
++        options: &transcribe_cpp::StreamOptions,
++    ) -> Result<ActiveStream<'_>, transcribe_cpp::Error> {
++        match self {
++            Self::Native(session) => session.stream(run, options).map(ActiveStream::Native),
++            #[cfg(feature = "tinyasr")]
++            Self::Tiny(models) => Ok(ActiveStream::Tiny(Box::new(tinyasr::Live::new(
++                models,
++                run.language.as_deref(),
++            )))),
++        }
++    }
++}
++
+ fn serve_stream(
+-    mut stream: Stream<'_>,
++    mut stream: ActiveStream<'_>,
+     requests: &mpsc::Receiver<Incoming>,
+     output: &mut impl Write,
+     on_gpu: bool,
+@@ -205,13 +241,17 @@ fn serve_stream(
+                     write_message(output, &injected_backend_error(), None)?;
+                     continue;
+                 }
+-                match stream.feed(&pcm) {
+-                    Ok(update) => {
+-                        let text = (update.committed_changed || update.tentative_changed)
+-                            .then(|| stream.text());
+-                        (Response::Fed { update, text }, false)
+-                    }
+-                    Err(e) => (run_error(e), false),
++                match &mut stream {
++                    #[cfg(feature = "tinyasr")]
++                    ActiveStream::Tiny(live) => (live.feed(&pcm), false),
++                    ActiveStream::Native(stream) => match stream.feed(&pcm) {
++                        Ok(update) => {
++                            let text = (update.committed_changed || update.tentative_changed)
++                                .then(|| stream.text());
++                            (Response::Fed { update, text }, false)
++                        }
++                        Err(e) => (run_error(e), false),
++                    },
+                 }
+             }
+             Request::Finalize { want_language } => {
+@@ -219,31 +259,33 @@ fn serve_stream(
+                     write_message(output, &injected_backend_error(), None)?;
+                     break;
+                 }
+-                match stream.finalize() {
+-                    Ok(update) => {
+-                        let language = if want_language {
+-                            stream.snapshot().language
+-                        } else {
+-                            None
+-                        };
+-                        let text = stream.text();
+-                        (
+-                            Response::Finalized {
+-                                update,
+-                                text,
+-                                language,
+-                            },
+-                            true,
+-                        )
+-                    }
+-                    // Finalize ends the stream even when it fails.
+-                    Err(e) => (run_error(e), true),
++                match &mut stream {
++                    #[cfg(feature = "tinyasr")]
++                    ActiveStream::Tiny(live) => (live.finish(want_language), true),
++                    ActiveStream::Native(stream) => match stream.finalize() {
++                        Ok(update) => {
++                            let language = if want_language {
++                                stream.snapshot().language
++                            } else {
++                                None
++                            };
++                            let text = stream.text();
++                            (
++                                Response::Finalized {
++                                    update,
++                                    text,
++                                    language,
++                                },
++                                true,
++                            )
++                        }
++                        // Finalize ends the stream even when it fails.
++                        Err(e) => (run_error(e), true),
++                    },
+                 }
+             }
+-            Request::StreamReset => {
+-                stream.reset();
+-                (Response::Ok, true)
+-            }
++            // Leaving the loop drops the session. Native Stream::drop calls reset.
++            Request::StreamReset => (Response::Ok, true),
+             _ => (
+                 Response::Error("a stream is active; finalize or reset it first".to_string()),
+                 false,
+@@ -281,7 +323,14 @@ fn load(
+     path: &Path,
+     backend: Backend,
+     selector: DeviceSelector,
+-) -> Result<(Session, LoadedInfo), String> {
++) -> Result<(Engine, LoadedInfo), String> {
++    #[cfg(feature = "tinyasr")]
++    if path.to_string_lossy().ends_with(".tzf.gz") {
++        if matches!(selector, DeviceSelector::Index(_)) {
++            return Err("TinyASR uses the CPU and does not support --device-index".into());
++        }
++        return tinyasr::load(path).map_err(|e| format!("Failed to load TinyASR: {e}"));
++    }
+     let device = match selector {
+         DeviceSelector::Auto => None,
+         DeviceSelector::Key(key) => {
+@@ -349,7 +398,7 @@ fn load(
+         supports_long_form: model.supports(Feature::LongForm),
+         supports_vocabulary: model.supports(Feature::Vocabulary),
+     };
+-    Ok((session, info))
++    Ok((Engine::Native(session), info))
+ }
+ 
+ /// Debug-build fault injection for exercising crash/hang recovery:
+diff --git a/src-tauri/src/engine_supervisor/worker/tinyasr.rs b/src-tauri/src/engine_supervisor/worker/tinyasr.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..55e7e856821ea8071bab6a4b255ee9c0158ea027
+--- /dev/null
++++ b/src-tauri/src/engine_supervisor/worker/tinyasr.rs
+@@ -0,0 +1,182 @@
++use super::{Engine, LoadedInfo, Response};
++use flate2::read::GzDecoder;
++use std::fs::File;
++use std::io::Read;
++use std::path::Path;
++use tinyasr::{Event, Files, Models, Session, Transcription, Word, DEFAULT_BEAM, SAMPLE_RATE};
++use transcribe_cpp::{Capabilities, StreamText, StreamUpdate, TimestampKind, Transcript};
++
++fn unpack(input: impl Read) -> anyhow::Result<Vec<u8>> {
++    // Bound expansion even for a locally replaced file.
++    const LIMIT: u64 = 64 * 1024 * 1024;
++    let mut bytes = Vec::new();
++    GzDecoder::new(input)
++        .take(LIMIT + 1)
++        .read_to_end(&mut bytes)?;
++    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "TinyASR file exceeds 64 MiB");
++    Ok(bytes)
++}
++
++// TinyASR uses internal script and dialect codes such as sr_latn and no-Bokmål.
++fn base(code: &str) -> &str {
++    code.split(['-', '_']).next().unwrap_or(code)
++}
++
++pub(super) fn load(path: &Path) -> anyhow::Result<(Engine, LoadedInfo)> {
++    let mut models = Models::load(Files {
++        asr: &unpack(File::open(path)?)?,
++        vad: &unpack(&include_bytes!("../../../silero_vad.onnx.gz")[..])?,
++    })
++    .map_err(anyhow::Error::msg)?;
++    let mut languages: Vec<_> = models
++        .langs()
++        .into_iter()
++        .map(|code| base(code).to_owned())
++        .collect();
++    languages.dedup();
++    anyhow::ensure!(!languages.is_empty(), "TinyASR model has no languages");
++    models.set_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
++    let info = LoadedInfo {
++        arch: "tinyasr".into(),
++        variant: languages.join("-"),
++        backend: "CPU".into(),
++        device: "CPU".into(),
++        device_uuid: None,
++        on_gpu: false,
++        capabilities: Capabilities {
++            native_sample_rate: SAMPLE_RATE as i32,
++            supports_language_detect: languages.len() > 1,
++            languages,
++            translate_target_languages: vec![],
++            max_timestamp_kind: TimestampKind::None,
++            supports_translate: false,
++            supports_streaming: true,
++            supports_spec_decode: false,
++            max_audio_ms: 0,
++        },
++        supports_initial_prompt: false,
++        // Transcription splits long input at pauses and supplies its own context.
++        supports_long_form: true,
++        supports_vocabulary: false,
++    };
++    Ok((Engine::Tiny(Box::new(models)), info))
++}
++
++fn languages<'a>(models: &'a Models, hint: Option<&str>) -> Vec<&'a str> {
++    let mut allowed = models.langs();
++    if let Some(language) = hint {
++        allowed.retain(|code| base(code) == language);
++    }
++    allowed
++}
++
++fn append(text: &mut String, words: Vec<Word>, has_prefix: bool) {
++    for word in words {
++        if (has_prefix || !text.is_empty()) && !word.join {
++            text.push(' ');
++        }
++        text.push_str(&word.text);
++    }
++}
++
++pub(super) fn run(models: &Models, pcm: &[f32], hint: Option<&str>) -> Transcript {
++    let allowed = languages(models, hint);
++    let mut pieces = Transcription::new(models, pcm, &allowed, DEFAULT_BEAM);
++    let mut text = String::new();
++    let mut language = None;
++    while let Some(words) = pieces.next() {
++        if hint.is_none() && language.is_none() && !words.is_empty() {
++            language = Some(base(pieces.lang()).to_owned());
++        }
++        append(&mut text, words, false);
++    }
++    Transcript {
++        raw_text: text.clone(),
++        text,
++        language,
++        timestamp_kind: TimestampKind::None,
++        ..Default::default()
++    }
++}
++
++pub(super) struct Live<'a> {
++    session: Session<'a>,
++    samples: usize,
++    update: StreamUpdate,
++    text: StreamText,
++}
++
++impl<'a> Live<'a> {
++    pub(super) fn new(models: &'a Models, hint: Option<&str>) -> Self {
++        Self {
++            session: Session::new(models, &languages(models, hint), Default::default()),
++            samples: 0,
++            update: StreamUpdate::default(),
++            text: StreamText::default(),
++        }
++    }
++
++    pub(super) fn feed(&mut self, pcm: &[f32]) -> Response {
++        self.samples += pcm.len();
++        let events = self.session.push(pcm);
++        self.apply(events, false);
++        Response::Fed {
++            update: self.update,
++            text: self.update.result_changed.then(|| self.text.clone()),
++        }
++    }
++
++    pub(super) fn finish(&mut self, want_language: bool) -> Response {
++        let events = self.session.finish();
++        self.apply(events, true);
++        Response::Finalized {
++            update: self.update,
++            language: (want_language && !self.text.full.is_empty())
++                .then(|| base(self.session.lang()).to_owned()),
++            text: std::mem::take(&mut self.text),
++        }
++    }
++
++    fn apply(&mut self, events: Vec<Event>, finalizing: bool) {
++        let text = &mut self.text;
++        let update = &mut self.update;
++        update.input_received_ms = (self.samples * 1000 / SAMPLE_RATE as usize) as i64;
++        update.is_final = finalizing;
++        update.committed_changed = false;
++        update.tentative_changed = false;
++        for event in events {
++            match event {
++                Event::Commit(words) => {
++                    if let Some(last) = words.last() {
++                        update.audio_committed_ms = (last.end * 1000.0) as i64;
++                    }
++                    append(&mut text.committed, words, false);
++                    update.committed_changed = true;
++                }
++                Event::Partial { mut open, tail } => {
++                    open.extend(tail);
++                    text.tentative.clear();
++                    append(&mut text.tentative, open, !text.committed.is_empty());
++                    update.tentative_changed = true;
++                }
++                Event::Replace(words) => {
++                    text.committed.clear();
++                    append(&mut text.committed, words, false);
++                    update.committed_changed = true;
++                }
++                Event::Language(_) | Event::Eou { .. } => {}
++            }
++        }
++        if finalizing {
++            update.audio_committed_ms = update.input_received_ms;
++            update.tentative_changed |= !text.tentative.is_empty();
++            text.tentative.clear();
++        }
++        update.buffered_ms = (update.input_received_ms - update.audio_committed_ms).max(0);
++        update.result_changed = update.committed_changed || update.tentative_changed;
++        if update.result_changed {
++            update.revision += 1;
++            text.full = text.display();
++        }
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 0c1cd4c828df8dc32e144b83854b47af9713c520..6295e10908b91fa038289e73d8680d9d9e10224f 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -254,7 +254,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
+             )
+             .unwrap(),
+         )
+-        .tooltip(tray::tray_tooltip())
++        .tooltip(tray::tray_tooltip(app_handle))
+         .icon_as_template(true);
+ 
+     // Windows notification-area convention: left click opens the app, right click
+@@ -1020,7 +1020,7 @@ pub fn run(cli_args: CliArgs) {
+             // for portable mode (redirects WebView2 cache to portable Data dir)
+             let mut win_builder =
+                 tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
+-                    .title("Handy")
++                    .title(&app.package_info().name)
+                     .inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
+                     .min_inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
+                     .resizable(true)
+diff --git a/src-tauri/src/managers/model.rs b/src-tauri/src/managers/model.rs
+index 8f8949b0c5b7f46a6c6f7879dc552961f3b06b0b..157b8f28dc0cac0cfe9f1b1479d566ef1e1b4c1b 100644
+--- a/src-tauri/src/managers/model.rs
++++ b/src-tauri/src/managers/model.rs
+@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
+ use tauri::{AppHandle, Emitter, Manager};
+ 
+ mod download;
++#[cfg(feature = "tinyasr")]
++mod tinyasr;
+ 
+ use download::{
+     HttpDownloadOutcome, RateMeter, DOWNLOAD_STALL_TIMEOUT, PROGRESS_THROTTLE, PROGRESS_TICK,
+@@ -420,6 +422,22 @@ fn hf_repo_dir(cached_file: &Path) -> Option<PathBuf> {
+         .map(Path::to_path_buf)
+ }
+ 
++/// Dicktator: Das Sprachpaket liegt nur einmal auf der Platte, in der App. Im Modellordner steht ein Verweis darauf statt
++/// einer Kopie; er wird bei jedem Start gerichtet, falls die App umgezogen ist.
++fn link_bundled_model(bundled: &Path, user: &Path) -> std::io::Result<()> {
++    if fs::read_link(user).is_ok_and(|target| target == bundled) {
++        return Ok(());
++    }
++    if fs::symlink_metadata(user).is_ok() {
++        fs::remove_file(user)?;
++    }
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(bundled, user)?;
++    #[cfg(not(unix))]
++    fs::copy(bundled, user)?;
++    Ok(())
++}
++
+ /// The blob a snapshot pointer owns, if it may be deleted along with it:
+ /// `None` for plain files (on Windows hf-hub's symlink fallback renames the
+ /// blob into the snapshot), dangling pointers (copies at other pins can share
+@@ -1057,6 +1075,11 @@ impl ModelManager {
+             },
+         );
+ 
++        #[cfg(feature = "tinyasr")]
++        for model in tinyasr::models() {
++            available_models.insert(model.id.clone(), model);
++        }
++
+         // Seed the bundled offline catalog before the on-disk scans, so a model
+         // already in the HF cache dedups onto its richer catalog entry (the scans
+         // only insert ids not already present) instead of showing as a bare cache
+@@ -1241,7 +1264,7 @@ impl ModelManager {
+ 
+     fn migrate_bundled_models(&self) -> Result<()> {
+         // Check for bundled models and copy them to user directory
+-        let bundled_models = ["ggml-small.bin"]; // Add other bundled models here if any
++        let bundled_models = ["ggml-small.bin", "fr-de.tzf.gz"]; // Add other bundled models here if any
+ 
+         for filename in &bundled_models {
+             let bundled_path = self.app_handle.path().resolve(
+@@ -1253,12 +1276,7 @@ impl ModelManager {
+                 if bundled_path.exists() {
+                     let user_path = self.models_dir.join(filename);
+ 
+-                    // Only copy if user doesn't already have the model
+-                    if !user_path.exists() {
+-                        info!("Migrating bundled model {} to user directory", filename);
+-                        fs::copy(&bundled_path, &user_path)?;
+-                        info!("Successfully migrated {}", filename);
+-                    }
++                    link_bundled_model(&bundled_path, &user_path)?;
+                 }
+             }
+         }
+@@ -2833,6 +2851,28 @@ mod tests {
+         assert!(readme.exists());
+     }
+ 
++    #[cfg(unix)]
++    #[test]
++    fn mitgeliefertes_paket_liegt_nur_einmal_auf_der_platte() {
++        let dir = tempfile::tempdir().unwrap();
++        let (alt, neu, ziel) = (
++            dir.path().join("alt.gz"),
++            dir.path().join("neu.gz"),
++            dir.path().join("fr-de.tzf.gz"),
++        );
++        fs::write(&alt, b"paket").unwrap();
++        fs::write(&neu, b"paket").unwrap();
++        // eine Kopie aus der ersten Fassung wird zum Verweis
++        fs::write(&ziel, b"kopie").unwrap();
++        link_bundled_model(&alt, &ziel).unwrap();
++        assert_eq!(fs::read_link(&ziel).unwrap(), alt);
++        // App umgezogen: der tote Verweis wird gerichtet, das Paket bleibt lesbar
++        fs::remove_file(&alt).unwrap();
++        assert!(!ziel.exists());
++        link_bundled_model(&neu, &ziel).unwrap();
++        assert_eq!(fs::read(&ziel).unwrap(), b"paket");
++    }
++
+     /// An HF-style cached file: a snapshot symlink to a blob named after its
+     /// content, so copies at several revisions can share one blob.
+     #[cfg(unix)]
+diff --git a/src-tauri/src/managers/model/download/tests.rs b/src-tauri/src/managers/model/download/tests.rs
+index dfe3356d91d4fbd8a2b6d3e5a775e420b9372a54..3cdde3c63f0142fafabce9e6de2253265c7205ca 100644
+--- a/src-tauri/src/managers/model/download/tests.rs
++++ b/src-tauri/src/managers/model/download/tests.rs
+@@ -577,3 +577,32 @@ async fn http_cancel_during_stalled_body_keeps_partial() {
+         "bytes received before the cancel must be kept for resume"
+     );
+ }
++
++#[cfg(feature = "tinyasr")]
++#[tokio::test]
++#[ignore = "downloads the TinyASR English/Russian/Ukrainian pack from GitHub"]
++async fn tinyasr_download_recovers_from_corrupt_partial() {
++    let model = super::super::tinyasr::models()
++        .find(|m| m.id == "tinyasr-en-ru-uk")
++        .unwrap();
++    let super::super::ModelSource::Url {
++        url,
++        sha256: Some(hash),
++    } = model.source
++    else {
++        panic!("expected a pinned TinyASR download");
++    };
++    let (_dir, path) = write_temp_file(b"corrupt prefix");
++    let cancel = CancellationToken::new();
++    // A server may ignore Range and replace the partial in one request.
++    if run_download(&url, &path, None, Some(&hash), &cancel)
++        .await
++        .is_err()
++    {
++        assert!(!path.exists());
++        run_download(&url, &path, None, Some(&hash), &cancel)
++            .await
++            .unwrap();
++    }
++    assert_eq!(ModelManager::compute_sha256(&path).unwrap(), hash);
++}
+diff --git a/src-tauri/src/managers/model/tinyasr.rs b/src-tauri/src/managers/model/tinyasr.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..75821cfb273f5945de8bed0a267c05b336a34e2a
+--- /dev/null
++++ b/src-tauri/src/managers/model/tinyasr.rs
+@@ -0,0 +1,109 @@
++use super::{ModelInfo, ModelSource};
++
++const REVISION: &str = "fe093cb214523821999dc66caca0a5ba0d87c07e";
++
++// Filename stem, compressed MiB and SHA-256 at REVISION.
++#[rustfmt::skip]
++const PACKS: &[(&str, u64, &str)] = &[
++    ("am", 35, "51a75b6df8bdc1b1d220015c5a9849499dfe63b8e1c59b7e9d4fa5777f6bb827"),
++    ("ar", 30, "5fe1ead077de58c3ad899b9ca8f25bf64797872ca8f8a380d41a8ed927e8cbb4"),
++    ("be", 35, "550c75a2e67f7d9a8f9a294a30d174ea3d4e6823035ce7905581f034c406f744"),
++    ("bg-sr-hr-bs-sl-mk", 35, "633afa5ce0d5f8395bf340c40d74135e8c688e9039d7a29b2f3793ceb1fe55a9"),
++    ("bn", 34, "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791"),
++    ("el", 34, "d3f8672c1908d2bcc34c92ee33b32ea89deea0c0e94559b923d5b4a7f3cc2361"),
++    ("en-es-it-pt", 31, "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
++    ("en-fa", 29, "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411"),
++    ("en-km", 29, "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590"),
++    ("en-ru-uk", 32, "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
++    ("fa", 34, "aaec798b1752cac92070a21f76ade1eb5773d118990345006f92891978a81514"),
++    ("fr-de", 31, "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"),
++    ("gu-bn-pa-si-or-as", 37, "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d"),
++    ("he", 36, "dcda824d137c690816796803af6dfccaab82beb3a1d9387e446803b12aa2d365"),
++    ("hi-mr-ur", 30, "5f537351717b1770462a9d5b5c073e02a8f861b7610afcf517f7b7127cff3840"),
++    ("hu-fi-et", 36, "1a9748a89206e1dd0d34111d36e9c26e6ce81118da9258287601adcaaebca353"),
++    ("id-ms", 30, "6182c427226c7ac59e92690fb86cde8414eba8ecb41af1d048bfb19d0e552756"),
++    ("ja", 37, "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7"),
++    ("ka-hy", 35, "28977ea8f4dae34968e1bc8f717dc8c34773fdbad97e5991c4fa369e22e5d73b"),
++    ("kk-ky", 36, "8cebf29c2f128fbbeed46a93681f47303dc80d0418a723671ba56fe2c2da1f06"),
++    ("ko", 36, "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0"),
++    ("ku", 35, "9036cad19914bbdef6e57e75632c397bfea8a38fa2c247ac07098deb73e4b04a"),
++    ("lt-lv", 35, "908d833e27a77289c20ff114b9567e45836d33eb7b79af037df649906b7d6991"),
++    ("mn", 35, "4ad0c074a4996f2e7de27a96504b5967fb53dc218b1c701c7c7b34d87f50f295"),
++    ("my", 34, "d0deec7b8c745e5f66424c3b98e745d300b0c5f881372a040216dfcbdffda7ce"),
++    ("nl-sv-no-da-is-af", 37, "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234"),
++    ("pl-cs-sk", 30, "571550b959e5214de3d8426db75cf108eda63bb532795200c32f0838fbb91849"),
++    ("ro-sq", 35, "3ded1e7a2330cf38ebabbf1521d90f91ab6f3c32fbf01be009910fc190546d91"),
++    ("ta-te-kn-ml", 37, "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853"),
++    ("tg", 35, "33eaf337b15c98673606e8865be06aa5847c329aed16fd623ac80cdf46592785"),
++    ("th-lo", 35, "eb8454822468b5d6b84846cd51ad92b1714278d435cefb818f8b43de68916e5c"),
++    ("tk", 35, "17c8a03f92f6a80f3d20536fea81b685b8fe801f7b2226c767cf0f27fb27c967"),
++    ("tr-az", 30, "84120b4649fa4d0d44888ef149d03cac9e4cdfd895d3dd17739f07cc63c85f67"),
++    ("tt-ba", 36, "ef115fb5378a2dfed47504c39383fb64a57561fdc417044e1732a2959b7feb7c"),
++    ("uz", 33, "525696fb30a35ca5adb5615faec55553f451b9c2aa5401b33fa15bec2ae833b6"),
++    ("vi", 35, "3181dd5e2382c447fb09e204b90dd43f5cf93d44dab32ee20bb2b162cee139bb"),
++    ("yue", 38, "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e"),
++    ("zh", 36, "5c381dab6ed388ac485c957835e3fe0d67edaebf00c98163b0666dabab478eea"),
++];
++
++pub(super) fn models() -> impl Iterator<Item = ModelInfo> {
++    PACKS.iter().map(|&(pack, size_mb, sha)| {
++        let filename = format!("{pack}.tzf.gz");
++        // The Uzbek package also includes English.
++        let codes = if pack == "uz" { "en-uz" } else { pack };
++        let supported_languages: Vec<_> = codes.split('-').map(String::from).collect();
++        ModelInfo {
++            id: format!("tinyasr-{pack}"),
++            name: format!("TinyASR · {}", codes.to_ascii_uppercase()),
++            description: "INT4 · CPU · GPL-3.0-or-later".into(),
++            source: ModelSource::Url {
++                url: format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{REVISION}/models/{filename}"),
++                sha256: Some(sha.into()),
++            },
++            filename,
++            size_mb,
++            is_downloaded: false,
++            is_downloading: false,
++            partial_size: 0,
++            accuracy_score: 0.0,
++            speed_score: 0.0,
++            supports_translation: false,
++            is_recommended: false,
++            supports_language_selection: supported_languages.len() > 1,
++            supports_language_detection: supported_languages.len() > 1,
++            supported_languages,
++            is_custom: false,
++            supports_streaming: true,
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::HashSet;
++
++    #[test]
++    fn packs_have_unique_ids_and_pinned_downloads() {
++        let mut ids = HashSet::new();
++        let mut files = HashSet::new();
++        for model in models() {
++            assert!(ids.insert(model.id));
++            assert!(model.filename.ends_with(".tzf.gz"));
++            let ModelSource::Url {
++                url,
++                sha256: Some(hash),
++            } = model.source
++            else {
++                panic!("missing TinyASR source");
++            };
++            assert!(url.ends_with(&format!("/{REVISION}/models/{}", model.filename)));
++            assert!(files.insert(model.filename));
++            assert_eq!(hash.len(), 64);
++            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
++            assert_eq!(
++                model.supports_language_detection,
++                model.supported_languages.len() > 1
++            );
++        }
++    }
++}
+diff --git a/src-tauri/src/managers/transcription.rs b/src-tauri/src/managers/transcription.rs
+index 3dbb00808dea03e211c3e81941b0fe6696cdc27d..0ac7c078279cc1d3aa3e6c6dcdbe83927d161d7a 100644
+--- a/src-tauri/src/managers/transcription.rs
++++ b/src-tauri/src/managers/transcription.rs
+@@ -602,6 +602,10 @@ impl TranscriptionManager {
+         // loadable device (a host without GPU access lists none).
+         let (backend, device) = match device_index {
+             Some(index) => (Backend::Auto, DeviceSelector::Index(index)),
++            #[cfg(feature = "tinyasr")]
++            None if model_info.filename.ends_with(".tzf.gz") => {
++                (Backend::Cpu, DeviceSelector::Auto)
++            }
+             None => {
+                 let settings = get_settings(&self.app_handle);
+                 let accelerator = settings.transcribe_accelerator;
+@@ -644,7 +648,7 @@ impl TranscriptionManager {
+         // The bound backend may differ from the request (e.g. CPU
+         // fallback under Auto or after a GPU crash); log what loaded.
+         info!(
+-            "Loaded transcribe-cpp model '{}' (requested {:?}, requested device {}, \
++            "Loaded model '{}' (requested {:?}, requested device {}, \
+              bound backend '{}', bound device '{}' (uuid {}), supports_streaming={}, \
+              supports_translate={}, supports_language_detect={})",
+             model_id,
+@@ -867,7 +871,7 @@ impl TranscriptionManager {
+         // for run-path capabilities.
+         let Some(info) = self.engine.loaded() else {
+             info!(
+-                "Live preview: model '{}' is not a loaded transcribe-cpp model; \
++                "Live preview: model '{}' is not loaded; \
+                  streaming is unavailable, using batch transcription",
+                 model_id
+             );
+@@ -1334,7 +1338,7 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
+     let model_supports_translate = info.capabilities.supports_translate;
+     let languages = info.capabilities.languages.clone();
+     debug!(
+-        "transcribe-cpp model '{}' on '{}': initial_prompt={}, vocabulary={}, translate={}, languages={:?}",
++        "Transcription model '{}' on '{}': initial_prompt={}, vocabulary={}, translate={}, languages={:?}",
+         settings.selected_model,
+         info.backend,
+         info.supports_initial_prompt,
+@@ -1383,7 +1387,7 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
+     };
+ 
+     debug!(
+-        "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}",
++        "Transcription run: task={:?}, language={:?}, vocabulary_terms={}",
+         run_options.task,
+         run_options.language,
+         run_options.vocabulary.len()
+@@ -1402,7 +1406,7 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
+ fn engine_error(e: EngineError) -> anyhow::Error {
+     match e {
+         EngineError::Cancelled => EngineError::Cancelled.into(),
+-        e => anyhow::anyhow!("transcribe-cpp transcription failed: {}", e),
++        e => anyhow::anyhow!("Transcription failed: {}", e),
+     }
+ }
+ 
+diff --git a/src-tauri/src/settings.rs b/src-tauri/src/settings.rs
+index 148b7fd1f9b26b162cd0753c176e7d82f6346d3d..19edb49fa27b8837c4f3d83fdd57b0e80b12e396 100644
+--- a/src-tauri/src/settings.rs
++++ b/src-tauri/src/settings.rs
+@@ -1127,6 +1127,21 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
+     settings
+ }
+ 
++/// Dicktator: Beim allerersten Start ist das mitgelieferte deutsche tinyasr-Paket schon gewählt, es fehlen nur noch die
++/// Freigaben für Mikrofon und Bedienungshilfen.
++fn first_run_settings() -> AppSettings {
++    let settings = get_default_settings();
++    #[cfg(feature = "tinyasr")]
++    let settings = AppSettings {
++        selected_model: "tinyasr-fr-de".to_string(),
++        onboarding_completed: true,
++        selected_language: "de".to_string(),
++        spoken_languages: vec!["de".to_string()],
++        ..settings
++    };
++    settings
++}
++
+ pub fn get_settings(app: &AppHandle) -> AppSettings {
+     let store = app
+         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
+@@ -1163,7 +1178,7 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
+ 
+         settings
+     } else {
+-        let default_settings = get_default_settings();
++        let default_settings = first_run_settings();
+         store.set("settings", serde_json::to_value(&default_settings).unwrap());
+         default_settings
+     };
+@@ -1817,6 +1832,17 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(feature = "tinyasr")]
++    #[test]
++    fn dicktator_startet_deutsch_mit_tinyasr() {
++        let settings = first_run_settings();
++        assert_eq!(settings.selected_model, "tinyasr-fr-de");
++        assert_eq!(settings.selected_language, "de");
++        assert!(settings.onboarding_completed);
++        // Gegenprobe: Ohne unsere Voreinstellung wäre kein Modell gewählt
++        assert!(get_default_settings().selected_model.is_empty());
++    }
++
+     #[cfg(not(target_os = "linux"))]
+     #[test]
+     fn default_overlay_style_is_live_when_overlay_defaults_on() {
+diff --git a/src-tauri/src/tray.rs b/src-tauri/src/tray.rs
+index b2b2ccbf2821e780a0b17b1165fea13bf33d0812..d1919e52b672e8028ffd3b6c29ce4a7d4ffbc7f3 100644
+--- a/src-tauri/src/tray.rs
++++ b/src-tauri/src/tray.rs
+@@ -610,15 +610,15 @@ fn load_tray_icon(resolved_icon_path: tauri::Result<PathBuf>) -> tauri::Result<I
+     Image::from_path(&resolved_icon_path).map(Image::to_owned)
+ }
+ 
+-pub fn tray_tooltip() -> String {
+-    version_label()
++pub fn tray_tooltip(app: &AppHandle) -> String {
++    version_label(&app.package_info().name)
+ }
+ 
+-fn version_label() -> String {
++fn version_label(name: &str) -> String {
+     if cfg!(debug_assertions) {
+-        format!("Handy v{} (Dev)", env!("CARGO_PKG_VERSION"))
++        format!("{name} v{} (Dev)", env!("CARGO_PKG_VERSION"))
+     } else {
+-        format!("Handy v{}", env!("CARGO_PKG_VERSION"))
++        format!("{name} v{}", env!("CARGO_PKG_VERSION"))
+     }
+ }
+ 
+@@ -666,7 +666,7 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
+     let (settings_accelerator, quit_accelerator) = (Some("Ctrl+,"), Some("Ctrl+Q"));
+ 
+     // Create common menu items
+-    let version_label = version_label();
++    let version_label = version_label(&app.package_info().name);
+     let version_i = MenuItem::with_id(app, "version", &version_label, false, None::<&str>)?;
+     let settings_i = MenuItem::with_id(
+         app,
+diff --git a/src-tauri/tauri.diktat.conf.json b/src-tauri/tauri.diktat.conf.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeae54c819900c043e42e8339f206fe40a2eeba2
+--- /dev/null
++++ b/src-tauri/tauri.diktat.conf.json
+@@ -0,0 +1,22 @@
++{
++  "productName": "Dicktator",
++  "identifier": "dicktator.desktop",
++  "bundle": {
++    "createUpdaterArtifacts": true,
++    "targets": [
++      "app",
++      "dmg"
++    ],
++    "macOS": {
++      "signingIdentity": "Dicktator"
++    }
++  },
++  "plugins": {
++    "updater": {
++      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEwRkYzQjNGMzYzODcwMUQKUldRZGNEZzJQenYvb0llUks2WVZNK1cwY2dlU3F2OE94MXQ1WVlpdktaSzNjN21WWTFwZHBQQlQK",
++      "endpoints": [
++        "https://github.com/L88iO9n5Gs/dicktator/releases/latest/download/latest.json"
++      ]
++    }
++  }
++}
+diff --git a/src/components/footer/Footer.tsx b/src/components/footer/Footer.tsx
+index f94bb621beb90425a6d20bd3922c89453094a664..7800ed85613483c1cebae27c2a77408d61a0c022 100644
+--- a/src/components/footer/Footer.tsx
++++ b/src/components/footer/Footer.tsx
+@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
+ 
+ import ModelSelector from "../model-selector";
+ import UpdateChecker from "../update-checker";
++import AutoUpdate from "../update-checker/AutoUpdate";
+ import NoticeChip from "./NoticeChip";
+ import TranscriptionStatus from "./TranscriptionStatus";
+ 
+@@ -39,6 +40,7 @@ const Footer: React.FC<FooterProps> = ({ onShowHistory }) => {
+           {/* Update Status */}
+           <div className="flex items-center gap-1">
+             <UpdateChecker />
++            <AutoUpdate />
+             <span>•</span>
+             {/* eslint-disable-next-line i18next/no-literal-string */}
+             <span>v{version}</span>
+diff --git a/src/components/icons/HandyTextLogo.tsx b/src/components/icons/HandyTextLogo.tsx
+index 682e63e2569ff9af6ebb0c3486497d6b2e589377..9db52c75443fd06a0ce530515c143e4861d50b38 100644
+--- a/src/components/icons/HandyTextLogo.tsx
++++ b/src/components/icons/HandyTextLogo.tsx
+@@ -1,3 +1,5 @@
++import { APP_NAME } from "@/lib/appName";
++
+ const HandyTextLogo = ({
+   width,
+   height,
+@@ -12,76 +14,28 @@ const HandyTextLogo = ({
+       width={width}
+       height={height}
+       className={className}
+-      viewBox="0 0 930 328"
+-      fill="none"
++      viewBox="0 0 930 240"
++      role="img"
++      aria-label={APP_NAME}
+       xmlns="http://www.w3.org/2000/svg"
+     >
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M160.305 286.202c-2.75.244-7.301.106-10.113-.306s-7.326-1.484-10.031-2.383c-2.706-.898-6.564-2.99-8.575-4.647s-4.806-5.446-6.213-8.418c-1.406-2.973-3.292-8.251-4.19-11.729-1.309-5.067-1.712-13.081-2.026-40.324-.216-18.7-.643-35.543-.951-37.429-.329-2.022-1.921-4.791-3.88-6.75-2.377-2.377-4.23-3.321-6.521-3.321-2.289 0-4.142.943-6.51 3.311-1.891 1.891-3.825 5.214-4.51 7.75-.778 2.875-1.014 8.491-.67 15.939.29 6.325 1.068 16.091 1.726 21.703.915 7.801.927 13.254.05 23.169-.63 7.133-1.82 15.234-2.642 18.004s-2.962 6.959-4.754 9.309c-1.793 2.35-5.269 5.512-7.725 7.027s-7.475 3.495-11.154 4.4c-4.566 1.123-9.33 1.507-15.012 1.208-6.786-.356-9.313-.975-13.675-3.349-2.944-1.602-6.872-4.768-8.73-7.034-1.857-2.267-4.66-7.005-6.23-10.529s-3.576-9.108-4.46-12.408-2.284-10.725-3.114-16.5c-.829-5.775-1.978-18.15-2.554-27.5s-1.55-31.85-2.167-50-.854-41.55-.528-52c.327-10.45 1.52-27.1 2.65-37 1.132-9.9 2.94-21.55 4.02-25.89s3.125-9.872 4.543-12.293c1.42-2.42 4.433-5.744 6.7-7.385 2.265-1.641 6.581-3.7 9.59-4.575 3.794-1.103 7.957-1.454 13.565-1.145 6.135.339 9.322 1.077 13.181 3.053 2.8 1.434 6.457 4.164 8.128 6.067s4.243 6.006 5.715 9.118 3.522 8.964 4.556 13.007 2.36 11.65 2.945 16.907c.587 5.256 1.066 15.425 1.066 22.597 0 11.814.193 13.232 2.051 15.09 1.388 1.388 2.722 1.839 4.125 1.393 1.14-.361 5.504-2.42 9.698-4.576s10.326-4.405 13.626-5 8.539-.82 11.641-.501 8.181 1.53 11.285 2.691c3.646 1.365 7.781 4.091 11.686 7.707 3.324 3.077 7.985 8.326 10.359 11.665s6.592 10.345 9.374 15.57 6.441 13.738 8.132 18.918 4.168 15.344 5.506 22.588 3.352 23.007 4.475 35.03 2.039 25.934 2.035 30.912c-.005 4.979-.47 11.977-1.034 15.552s-1.926 9.25-3.027 12.612-3.61 7.989-5.575 10.284c-1.964 2.295-5.309 5.059-7.431 6.142-2.123 1.083-6.012 2.387-8.643 2.898s-7.033 1.128-9.783 1.371"
+-        className="logo-primary"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M161.628 301.144c3.262-.289 8.177-.978 11.32-1.588 3.968-.771 9.189-2.521 12.599-4.261 3.988-2.035 8.837-6.043 12.011-9.75 3.296-3.851 6.743-10.211 8.433-15.368 1.352-4.127 2.902-10.582 3.59-14.944.697-4.414 1.212-12.17 1.217-17.877.004-5.576-.936-19.857-2.1-32.32-1.161-12.432-3.228-28.612-4.659-36.359-1.451-7.857-4.083-18.654-5.998-24.519-1.966-6.024-5.969-15.335-9.151-21.312-3.063-5.754-7.602-13.294-10.389-17.213-2.986-4.2-8.332-10.22-12.393-13.98-5.243-4.855-10.982-8.639-16.621-10.749-4.284-1.603-10.611-3.112-15.007-3.564-4.528-.465-11.176-.179-15.836.661-3.27.59-7.69 2.008-11.881 3.714-.134-7.049-.574-15.257-1.116-20.119-.659-5.914-2.103-14.2-3.321-18.961-1.261-4.93-3.625-11.682-5.529-15.705-2.03-4.293-5.33-9.556-8.002-12.6-2.994-3.41-8.163-7.268-12.563-9.521C70.314 1.779 65.122.576 57.04.13c-7.18-.396-12.991.094-18.577 1.718-4.62 1.343-10.5 4.147-14.204 6.831-3.949 2.86-8.373 7.738-10.84 11.95-2.244 3.827-4.76 10.636-6.159 16.253-1.275 5.126-3.167 17.312-4.366 27.81C1.715 75.009.494 92.07.154 102.927c-.339 10.83-.099 34.53.528 52.979.621 18.275 1.602 40.897 2.188 50.411.598 9.723 1.783 22.479 2.678 28.711.907 6.314 2.41 14.282 3.472 18.247 1.094 4.085 3.366 10.408 5.247 14.631 2.082 4.677 5.558 10.551 8.33 13.934 3.13 3.818 8.572 8.204 13.16 10.702 6.51 3.543 11.186 4.688 20.06 5.154 7.088.372 13.313-.129 19.383-1.623 5.106-1.256 11.559-3.801 15.445-6.199 4.03-2.485 8.877-6.894 11.777-10.697 2.219-2.909 4.488-7.018 6.03-10.818 1.05 3.078 2.275 6.206 3.362 8.504 2.301 4.864 6.405 10.425 10.231 13.579 3.472 2.861 8.966 5.839 13.388 7.308 3.536 1.174 8.905 2.449 12.586 2.989 3.96.58 9.684.753 13.609.406m-11.436-15.248c2.812.412 7.363.55 10.113.306 2.75-.243 7.153-.86 9.783-1.371s6.52-1.815 8.643-2.898c2.122-1.083 5.467-3.847 7.431-6.142s4.473-6.923 5.575-10.285c1.101-3.361 2.463-9.036 3.028-12.611.564-3.575 1.028-10.573 1.033-15.552s-.912-18.889-2.035-30.912-3.137-27.786-4.475-35.03-3.816-17.409-5.506-22.588-5.35-13.693-8.132-18.918-7-12.232-9.374-15.57-7.035-8.588-10.359-11.666c-3.904-3.615-8.04-6.341-11.686-7.706-3.104-1.161-8.182-2.372-11.285-2.691-3.102-.32-8.341-.094-11.641.501s-9.431 2.845-13.625 5-8.559 4.215-9.7 4.576c-1.402.446-2.736-.005-4.124-1.393-1.858-1.858-2.05-3.276-2.05-15.09 0-7.172-.48-17.34-1.067-22.597-.586-5.257-1.911-12.865-2.945-16.907-1.034-4.043-3.084-9.896-4.556-13.007-1.472-3.112-4.044-7.215-5.715-9.118-1.67-1.903-5.328-4.633-8.128-6.067-3.86-1.976-7.046-2.714-13.181-3.053-5.608-.309-9.771.042-13.564 1.145-3.01.875-7.326 2.934-9.592 4.575-2.265 1.641-5.28 4.964-6.698 7.385-1.42 2.421-3.463 7.953-4.543 12.293s-2.89 15.99-4.02 25.89c-1.131 9.9-2.324 26.55-2.65 37s-.09 33.85.527 52 1.592 40.65 2.167 50c.576 9.35 1.725 21.725 2.554 27.5.83 5.775 2.231 13.2 3.115 16.5.883 3.3 2.89 8.884 4.46 12.408s4.372 8.262 6.23 10.529c1.857 2.266 5.785 5.432 8.729 7.034 4.362 2.374 6.89 2.993 13.675 3.349 5.682.299 10.446-.085 15.012-1.208 3.68-.905 8.699-2.885 11.155-4.4s5.932-4.677 7.724-7.027 3.932-6.539 4.754-9.309c.823-2.77 2.012-10.872 2.642-18.004.877-9.915.865-15.368-.05-23.169-.658-5.612-1.435-15.378-1.727-21.703-.343-7.448-.107-13.064.67-15.939.686-2.536 2.62-5.859 4.511-7.75 2.368-2.368 4.221-3.311 6.51-3.311 2.291 0 4.144.944 6.521 3.321 1.959 1.959 3.551 4.728 3.88 6.75.308 1.886.736 18.729.951 37.429.314 27.243.717 35.257 2.026 40.324.898 3.478 2.784 8.756 4.19 11.729s4.202 6.761 6.213 8.418 5.869 3.749 8.575 4.647 7.219 1.971 10.031 2.383"
+-        className="logo-stroke"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M342.305 282.303c-2.75.267-6.794.045-8.987-.494-2.193-.54-5.343-1.913-7-3.051s-4.532-4.054-6.389-6.479-4.518-4.696-5.914-5.046c-1.9-.477-4.79.568-11.519 4.163-4.94 2.64-11.729 5.662-15.087 6.716-3.357 1.054-10.086 2.18-14.953 2.504-5.317.353-11.481.103-15.438-.626-3.623-.667-9.063-2.385-12.089-3.816-3.249-1.537-8.042-5.181-11.706-8.9-4.635-4.704-7.668-9.153-11.989-17.588-3.182-6.21-6.81-14.603-8.063-18.652-1.254-4.048-3.048-11.923-3.988-17.5-.954-5.657-1.709-15.443-1.709-22.139 0-6.766.757-16.491 1.735-22.297.955-5.663 2.637-13.088 3.738-16.5 1.102-3.411 3.742-9.83 5.867-14.262 2.594-5.411 6.067-10.439 10.566-15.298 3.686-3.982 9.521-9.251 12.967-11.71s9.121-5.756 12.612-7.327 9.946-3.699 14.346-4.73c5.526-1.296 11.711-1.87 20-1.854 8.977.016 14.461.602 21.768 2.326 5.372 1.267 12.878 3.86 16.68 5.762s9.234 5.546 12.073 8.098c2.838 2.553 6.709 6.925 8.601 9.716 1.892 2.792 4.312 8.001 5.379 11.576s3.071 13.7 4.454 22.5c1.384 8.8 3.441 23.65 4.571 33 1.131 9.35 2.919 21.95 3.975 28s2.636 15.159 3.512 20.243c1.248 7.248 1.364 10.471.539 14.935-.579 3.13-1.973 7.594-3.099 9.919-1.125 2.325-3.841 6.267-6.035 8.759s-6.335 5.664-9.203 7.049c-2.868 1.384-7.465 2.735-10.215 3.003m-54.101-61.699c4.787-.29 6.269-.815 7.865-2.783 1.678-2.07 1.865-3.306 1.275-8.426-.38-3.3-.994-15.378-1.365-26.839-.666-20.602-.702-20.863-3.151-22.845-1.814-1.467-3.377-1.858-5.843-1.458-1.851.301-4.889 1.708-6.75 3.128-1.862 1.42-4.482 4.479-5.822 6.798s-3.15 6.66-4.022 9.648c-.908 3.11-1.581 9.093-1.574 14 .007 4.712.638 10.919 1.403 13.793s2.337 6.756 3.494 8.628 3.563 4.148 5.347 5.059c2.259 1.152 5.036 1.546 9.143 1.297"
+-        className="logo-primary"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M343.758 297.232c4.578-.445 10.875-2.297 15.282-4.423 4.692-2.265 10.439-6.666 13.942-10.647 3.042-3.455 6.519-8.502 8.277-12.134 1.745-3.603 3.537-9.34 4.348-13.729 1.194-6.456 1.017-11.359-.507-20.207-.877-5.091-2.459-14.21-3.517-20.276-1.005-5.759-2.759-18.111-3.86-27.221-1.152-9.525-3.233-24.551-4.645-33.53-1.481-9.42-3.589-20.07-4.898-24.458-1.494-5.007-4.562-11.609-7.336-15.703-2.597-3.831-7.273-9.114-10.989-12.455-3.867-3.477-10.418-7.87-15.391-10.359-4.917-2.46-13.506-5.427-19.947-6.946-8.481-2.002-15.104-2.71-25.185-2.727-9.366-.017-16.669.66-23.45 2.25-5.302 1.242-12.669 3.671-17.078 5.655-4.414 1.986-10.941 5.778-15.17 8.796-4.335 3.093-10.918 9.038-15.261 13.729-5.495 5.935-9.825 12.204-13.085 19.004-2.397 5.002-5.288 12.028-6.615 16.138-1.356 4.2-3.19 12.295-4.255 18.617-1.123 6.66-1.944 17.214-1.944 24.789 0 7.502.819 18.117 1.917 24.632 1.044 6.195 2.984 14.707 4.451 19.443 1.547 4.998 5.498 14.138 9.042 21.056 4.967 9.696 8.836 15.372 14.654 21.276 4.809 4.88 10.964 9.56 15.976 11.931 4.231 2.002 10.914 4.111 15.786 5.009 5.278.973 12.666 1.272 19.15.841 5.977-.397 13.853-1.716 18.452-3.16 4.369-1.371 11.966-4.753 17.663-7.797q.403-.216.78-.414c2.395 2.706 5.163 5.318 7.478 6.909 3.195 2.195 8.011 4.294 11.912 5.253 3.932.967 9.663 1.283 14.023.858m-10.44-15.423c2.193.539 6.237.761 8.987.494 2.75-.268 7.347-1.619 10.215-3.003s7.009-4.556 9.203-7.049c2.194-2.492 4.91-6.434 6.035-8.759s2.52-6.789 3.099-9.919c.825-4.464.709-7.687-.539-14.935-.876-5.084-2.456-14.193-3.512-20.243s-2.844-18.65-3.975-28c-1.13-9.35-3.187-24.2-4.571-33s-3.388-18.925-4.454-22.5c-1.067-3.575-3.487-8.784-5.379-11.576s-5.763-7.163-8.601-9.716-8.272-6.196-12.073-8.098-11.308-4.495-16.68-5.762c-7.307-1.724-12.791-2.31-21.768-2.326-8.289-.015-14.474.558-20 1.853-4.4 1.032-10.856 3.161-14.346 4.731-3.491 1.571-9.166 4.868-12.612 7.327s-9.281 7.728-12.967 11.71c-4.499 4.859-7.972 9.887-10.566 15.298-2.125 4.432-4.765 10.851-5.867 14.262-1.101 3.412-2.783 10.837-3.738 16.5-.978 5.806-1.735 15.531-1.735 22.297 0 6.696.755 16.482 1.709 22.139.94 5.577 2.734 13.452 3.988 17.5 1.253 4.049 4.881 12.442 8.063 18.652 4.321 8.435 7.354 12.884 11.989 17.588 3.664 3.719 8.457 7.363 11.706 8.9 3.026 1.431 8.466 3.149 12.089 3.816 3.957.729 10.121.979 15.438.626 4.867-.324 11.596-1.45 14.953-2.504 3.358-1.054 10.147-4.076 15.087-6.716 6.729-3.595 9.619-4.64 11.519-4.163 1.396.35 4.057 2.621 5.914 5.046s4.732 5.34 6.389 6.479c1.657 1.138 4.807 2.511 7 3.051m-37.249-63.988c-1.596 1.968-3.078 2.493-7.865 2.783-4.107.249-6.884-.145-9.143-1.297-1.784-.911-4.19-3.187-5.347-5.059s-2.729-5.754-3.494-8.628-1.396-9.081-1.403-13.793c-.007-4.907.666-10.89 1.574-14 .872-2.988 2.682-7.329 4.022-9.648s3.96-5.378 5.822-6.798c1.861-1.42 4.899-2.827 6.75-3.128 2.466-.4 4.029-.009 5.843 1.458 2.449 1.982 2.485 2.243 3.151 22.845.371 11.461.985 23.539 1.365 26.839.59 5.12.403 6.356-1.275 8.426"
+-        className="logo-stroke"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M425.018 287.825c-3.692-.039-8.395-.688-10.45-1.444-2.056-.755-5.754-2.76-8.218-4.455s-6.549-5.981-9.077-9.524-5.475-8.941-6.549-11.997c-1.074-3.057-2.375-8.36-2.891-11.784-.515-3.424-1.456-20.176-2.09-37.226-.635-17.05-.906-41.8-.603-55 .348-15.203 1.117-26.997 2.098-32.178.851-4.497 2.618-11.127 3.927-14.731 1.308-3.605 3.874-8.502 5.701-10.882s5.201-5.77 7.499-7.534c2.298-1.763 6.374-3.965 9.059-4.893 2.741-.947 7.95-1.692 11.881-1.7 4.423-.008 8.636.644 11.444 1.772 2.444.982 6.124 3.116 8.177 4.742s5.795 6.087 8.316 9.914c3.209 4.87 5.396 7.161 7.29 7.636 2.121.533 4.657-.375 11.739-4.205 4.969-2.686 11.959-5.659 15.534-6.605s9.251-1.746 12.614-1.778c3.362-.032 8.535.401 11.495.963 2.961.561 8.14 2.311 11.51 3.888s7.872 4.45 10.005 6.385c2.132 1.934 5.335 5.937 7.117 8.895s4.546 8.963 6.141 13.345c1.595 4.381 3.652 12.016 4.57 16.966 1.187 6.393 1.844 17.402 2.267 38 .377 18.325.158 35.626-.594 47-.654 9.9-1.846 21.359-2.648 25.464-.802 4.106-2.153 9.555-3.001 12.11-.849 2.554-3.074 6.434-4.946 8.621-2.103 2.457-5.815 5.062-9.717 6.822-4.765 2.148-8.316 2.954-14.484 3.286-6.395.344-9.686-.02-15.135-1.675-5.101-1.55-8.286-3.304-11.906-6.559-2.718-2.444-6.393-7.165-8.166-10.491s-3.921-9.317-4.773-13.313c-1.104-5.174-1.379-9.999-.958-16.765.326-5.225 1.721-16.371 3.101-24.768s2.508-17.975 2.508-21.282c0-3.308-.613-7.462-1.362-9.232s-2.315-4.067-3.479-5.104c-1.344-1.198-3.615-1.887-6.217-1.887-2.486 0-5.151.768-6.771 1.951-1.469 1.073-3.546 3.715-4.615 5.871-1.739 3.505-1.963 6.357-2.113 26.936-.093 12.658-.424 28.865-.735 36.015-.401 9.193-1.196 15.014-2.717 19.877-1.681 5.379-3.18 7.908-6.879 11.607-3.084 3.083-6.724 5.476-10.458 6.873-3.891 1.455-7.883 2.121-12.441 2.073"
+-        className="logo-primary"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M424.86 302.824c6.365.067 12.191-.904 17.855-3.023 5.792-2.167 11.241-5.749 15.808-10.315 4.99-4.99 7.717-9.303 9.978-15.87a46 46 0 0 0 1.189 2.412c2.589 4.857 7.345 10.968 11.374 14.59 5.294 4.76 10.42 7.584 17.575 9.757 7.175 2.179 12.211 2.737 20.301 2.301 7.948-.428 13.31-1.644 19.844-4.59 5.79-2.611 11.293-6.474 14.946-10.742 3.114-3.638 6.314-9.216 7.786-13.647 1.076-3.239 2.573-9.279 3.488-13.962.955-4.892 2.2-16.857 2.893-27.35.785-11.866 1.009-29.575.624-48.298-.44-21.431-1.128-32.954-2.515-40.429-1.068-5.75-3.34-14.185-5.224-19.36-1.905-5.234-5.064-12.099-7.388-15.956-2.505-4.157-6.618-9.297-9.886-12.262-3.322-3.014-9.074-6.685-13.726-8.862-4.452-2.083-10.81-4.231-15.073-5.04-3.956-.75-10.11-1.265-14.432-1.224-4.642.043-11.556 1.018-16.31 2.277-4.863 1.287-12.899 4.704-18.83 7.91l-.286.155c-3.231-4.66-7.41-9.528-10.612-12.064-3.185-2.523-8.118-5.383-11.898-6.902-4.795-1.926-10.859-2.865-17.066-2.853-5.483.011-12.304.987-16.748 2.522-4.218 1.457-9.724 4.431-13.296 7.173-3.345 2.568-7.647 6.89-10.264 10.298-2.826 3.682-6.098 9.927-7.902 14.898-1.597 4.398-3.57 11.802-4.565 17.06-1.183 6.248-1.989 18.611-2.356 34.623-.311 13.522-.036 38.568.609 55.902.662 17.79 1.61 34.664 2.248 38.901.653 4.343 2.179 10.562 3.572 14.524 1.581 4.5 5.193 11.117 8.49 15.737 3.468 4.86 8.724 10.375 12.784 13.168 3.432 2.362 8.211 4.953 11.549 6.179 3.914 1.438 10.207 2.307 15.464 2.362m-10.292-16.443c2.055.756 6.758 1.405 10.45 1.444 4.558.048 8.55-.618 12.441-2.073 3.734-1.397 7.374-3.79 10.458-6.873 3.699-3.699 5.198-6.228 6.879-11.607 1.521-4.863 2.316-10.684 2.717-19.877.311-7.15.642-23.357.735-36.015.15-20.579.374-23.431 2.113-26.936 1.069-2.156 3.146-4.798 4.615-5.871 1.62-1.183 4.285-1.951 6.771-1.951 2.602 0 4.873.689 6.217 1.887 1.164 1.037 2.73 3.334 3.479 5.104s1.362 5.924 1.362 9.232-1.129 12.884-2.508 21.282-2.775 19.543-3.101 24.768c-.421 6.766-.145 11.591.958 16.765.853 3.996 3 9.987 4.773 13.313s5.448 8.047 8.166 10.491c3.62 3.255 6.805 5.009 11.906 6.559 5.449 1.655 8.74 2.019 15.135 1.675 6.169-.332 9.719-1.138 14.485-3.286 3.901-1.76 7.613-4.365 9.716-6.822 1.872-2.187 4.097-6.067 4.946-8.621s2.199-8.004 3.001-12.11 1.994-15.564 2.648-25.464c.752-11.374.971-28.675.594-47-.423-20.598-1.08-31.607-2.267-38-.918-4.95-2.975-12.585-4.57-16.966s-4.358-10.387-6.141-13.345c-1.782-2.958-4.985-6.961-7.117-8.895-2.133-1.935-6.634-4.808-10.005-6.385-3.37-1.577-8.549-3.327-11.51-3.888-2.96-.561-8.133-.995-11.495-.963-3.363.031-9.039.832-12.614 1.778s-10.565 3.919-15.534 6.605c-7.082 3.83-9.618 4.738-11.739 4.205-1.894-.475-4.081-2.766-7.29-7.636-2.521-3.827-6.263-8.288-8.316-9.914s-5.733-3.76-8.177-4.742c-2.808-1.128-7.021-1.78-11.444-1.772-3.931.008-9.139.753-11.881 1.7-2.685.928-6.761 3.13-9.059 4.893-2.298 1.764-5.672 5.155-7.499 7.534-1.827 2.38-4.393 7.277-5.701 10.882-1.309 3.604-3.076 10.234-3.927 14.731-.981 5.181-1.75 16.975-2.098 32.178-.303 13.2-.032 37.95.603 55 .634 17.05 1.575 33.802 2.09 37.226.516 3.424 1.817 8.727 2.891 11.784 1.074 3.056 4.022 8.455 6.549 11.997 2.528 3.543 6.612 7.828 9.077 9.524s6.162 3.7 8.218 4.455"
+-        className="logo-stroke"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M646.483 270.798c-2.298-.053-8.228-.725-13.178-1.494s-11.925-2.334-15.5-3.479-9.356-3.668-12.846-5.608-9.166-6.294-12.612-9.675-8.329-9.341-10.853-13.244-5.903-10.429-7.51-14.5c-1.607-4.072-3.642-10.328-4.522-13.903s-2.043-10.437-2.584-15.25a78.7 78.7 0 0 1 .01-17.5c.546-4.812 1.654-11.607 2.464-15.1.809-3.492 2.62-9.792 4.024-14 1.405-4.207 3.94-10.125 5.633-13.15s5.128-8.116 7.635-11.314c2.506-3.197 7.28-7.878 10.609-10.402s9.732-6.326 14.229-8.45c4.498-2.124 12.373-4.868 17.5-6.098 7.8-1.87 11.692-2.197 23.823-1.996 14.121.233 14.555.178 16.589-2.119 1.612-1.82 2.381-4.84 3.367-13.24.703-5.984 2.355-14.706 3.672-19.38 1.316-4.676 4.63-13.06 7.364-18.633 3.881-7.912 6.188-11.245 10.527-15.21 3.717-3.398 7.317-5.634 10.874-6.756 3.842-1.21 7.507-1.545 13.212-1.204 5.34.318 9.233 1.16 12.03 2.598 2.274 1.17 5.611 3.604 7.417 5.41 1.805 1.805 4.341 5.596 5.636 8.424s2.907 8.905 3.583 13.506c.676 4.6 1.218 16.464 1.205 26.364-.014 9.9-.592 45.675-1.286 79.5s-1.712 65.325-2.263 70-1.91 11.862-3.021 15.97-3.208 9.652-4.66 12.319-4.217 6.235-6.147 7.929c-1.929 1.694-6.003 4.224-9.053 5.621-4.009 1.838-7.772 2.659-13.582 2.966-7.322.386-8.701.139-15.5-2.772-5.466-2.34-8.4-3.054-10.964-2.668-1.925.29-6.246 1.419-9.602 2.508s-9.576 2.463-13.822 3.053c-4.246.591-9.6 1.031-11.898.977m3.98-67.903c1.967 0 4.361-.986 6.247-2.574 1.683-1.415 3.586-4.331 4.229-6.479.758-2.528.954-7.354.558-13.677-.337-5.373-1.298-12.046-2.134-14.829-.837-2.782-2.59-6.062-3.896-7.289s-3.955-2.487-5.887-2.801c-2.298-.373-4.778.031-7.177 1.17-2.3 1.091-4.637 3.395-6.271 6.184-1.895 3.235-2.741 6.353-3.106 11.454-.276 3.855.031 9.334.682 12.175s2.402 6.919 3.891 9.061 4.274 4.73 6.191 5.75 4.919 1.855 6.673 1.855"
+-        className="logo-primary"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M646.135 285.794c3.256.076 9.335-.423 14.312-1.116 5.079-.706 12.15-2.268 16.386-3.643a87 87 0 0 1 6.295-1.756c.803.244 2.026.706 3.737 1.438 8.905 3.813 12.574 4.469 22.194 3.962 7.586-.4 13.177-1.621 19.041-4.308 4.298-1.97 9.594-5.259 12.701-7.986 3.316-2.912 7.164-7.875 9.426-12.03 2.066-3.797 4.567-10.41 5.964-15.574 1.308-4.836 2.804-12.744 3.438-18.131.638-5.416 1.651-36.757 2.363-71.447.696-33.926 1.275-69.756 1.289-79.788.014-10.578-.557-23.069-1.364-28.565-.867-5.899-2.83-13.3-4.785-17.57-2.005-4.377-5.532-9.65-8.669-12.786-2.905-2.905-7.506-6.26-11.161-8.141-4.951-2.547-10.758-3.802-17.998-4.234-7.404-.442-12.851.055-18.616 1.873-5.822 1.835-11.257 5.21-16.484 9.988-5.89 5.383-9.23 10.21-13.874 19.677-3.113 6.345-6.756 15.564-8.336 21.173-1.542 5.478-3.34 14.966-4.13 21.697q-.14 1.186-.268 2.176a947 947 0 0 1-4.543-.066c-13.296-.22-18.394.207-27.569 2.408-6.115 1.467-14.965 4.55-20.408 7.12-5.398 2.55-12.69 6.88-16.885 10.061-4.348 3.296-10.046 8.883-13.353 13.102-2.966 3.784-6.832 9.513-8.919 13.241-2.184 3.903-5.084 10.674-6.771 15.727-1.547 4.635-3.487 11.384-4.409 15.364-.95 4.098-2.149 11.447-2.756 16.794a93.7 93.7 0 0 0-.011 20.866c.608 5.419 1.878 12.909 2.925 17.162 1.049 4.258 3.29 11.15 5.134 15.822 1.977 5.008 5.813 12.414 8.866 17.137 3.13 4.842 8.717 11.66 12.945 15.808 4.365 4.283 11.102 9.451 15.83 12.079 4.341 2.412 11.028 5.332 15.559 6.783 4.378 1.401 12.099 3.134 17.772 4.015 5.547.862 12.025 1.596 15.132 1.668m-12.83-16.49c4.95.769 10.88 1.441 13.178 1.494 2.298.054 7.652-.386 11.898-.977 4.246-.59 10.466-1.964 13.822-3.053s7.677-2.218 9.602-2.508c2.564-.386 5.498.328 10.964 2.668 6.799 2.911 8.178 3.158 15.5 2.772 5.81-.307 9.573-1.128 13.582-2.966 3.05-1.397 7.124-3.927 9.053-5.621s4.696-5.262 6.147-7.929 3.549-8.211 4.66-12.319 2.471-11.295 3.021-15.97c.551-4.675 1.569-36.175 2.263-70s1.272-69.6 1.286-79.5c.013-9.9-.529-21.764-1.205-26.364s-2.288-10.678-3.583-13.506-3.831-6.62-5.636-8.425-5.143-4.24-7.417-5.41c-2.797-1.438-6.69-2.279-12.03-2.597-5.705-.34-9.37-.007-13.212 1.204-3.557 1.122-7.157 3.358-10.874 6.755-4.339 3.966-6.646 7.299-10.527 15.21-2.734 5.574-6.048 13.958-7.364 18.633-1.317 4.675-2.969 13.397-3.672 19.382-.986 8.398-1.755 11.42-3.367 13.24-2.034 2.296-2.468 2.351-16.589 2.118-12.131-.2-16.023.125-23.823 1.996-5.127 1.23-13.002 3.974-17.5 6.098s-10.9 5.927-14.229 8.45c-3.329 2.524-8.103 7.205-10.609 10.402-2.507 3.198-5.942 8.289-7.635 11.314s-4.228 8.943-5.633 13.151c-1.404 4.207-3.215 10.507-4.024 14-.81 3.492-1.918 10.287-2.464 15.099a78.7 78.7 0 0 0-.01 17.5c.541 4.813 1.703 11.675 2.584 15.25.88 3.575 2.915 9.831 4.522 13.903 1.607 4.071 4.986 10.596 7.51 14.5s7.408 9.863 10.853 13.244c3.446 3.381 9.121 7.735 12.612 9.675s9.271 4.463 12.846 5.608 10.55 2.71 15.5 3.479m23.405-68.983c-1.886 1.588-4.28 2.574-6.247 2.574-1.754 0-4.757-.835-6.673-1.855s-4.703-3.607-6.192-5.75-3.239-6.22-3.89-9.061-.958-8.32-.682-12.175c.365-5.101 1.211-8.219 3.106-11.454 1.634-2.789 3.971-5.093 6.271-6.184 2.399-1.139 4.879-1.543 7.177-1.17 1.932.314 4.581 1.574 5.887 2.801s3.059 4.507 3.896 7.289 1.797 9.456 2.134 14.829c.396 6.323.2 11.149-.558 13.677-.643 2.148-2.546 5.064-4.229 6.479"
+-        className="logo-stroke"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M794.072 312.303c-4.822.265-10.949.087-13.616-.394-2.667-.482-7.247-2.05-10.178-3.483-3.125-1.53-7.596-5.057-10.815-8.534-3.498-3.778-6.292-8.026-7.706-11.712-1.256-3.276-2.427-9.057-2.701-13.329-.404-6.292-.114-8.403 1.746-12.727 1.27-2.952 4.15-6.953 6.691-9.296 2.454-2.261 6.792-5.179 9.64-6.482 2.847-1.304 9.226-3.323 14.175-4.487s10.063-2.803 11.366-3.641c2.04-1.313 2.296-2.1 1.848-5.674-.286-2.282-2.975-9.553-5.974-16.159s-7.501-17.406-10.003-24-6.165-17.165-8.141-23.49-4.955-18.25-6.62-26.5c-1.664-8.25-3.308-18.931-3.651-23.736-.368-5.144-.144-11.653.546-15.827.644-3.9 2.244-9.194 3.555-11.764 1.312-2.57 3.664-5.86 5.228-7.313s4.701-3.57 6.973-4.709c2.271-1.137 6.788-2.497 10.038-3.02 3.512-.566 7.809-.597 10.59-.077 2.575.48 6.44 1.772 8.59 2.868 2.15 1.097 5.685 4.012 7.856 6.479 2.171 2.466 5.424 7.689 7.23 11.605 2.207 4.79 4.372 12.532 6.612 23.65 1.844 9.149 4.363 18.582 5.642 21.129 1.272 2.53 3.094 5.07 4.048 5.644 1.348.81 2.216.564 3.877-1.097 1.829-1.829 2.476-4.884 4.446-20.986 1.268-10.365 2.97-21.996 3.782-25.846s2.442-9.566 3.622-12.702c1.191-3.167 4.131-7.91 6.613-10.671 2.458-2.733 6.396-5.903 8.752-7.043s6.967-2.355 10.248-2.697c3.38-.354 8.445-.11 11.685.563 3.146.654 7.858 2.62 10.473 4.369 2.877 1.925 5.982 5.24 7.866 8.396 1.711 2.868 3.736 8.043 4.498 11.5.782 3.544 1.346 11.313 1.295 17.814-.05 6.34-.646 18.04-1.325 26-.678 7.959-2.112 19.871-3.186 26.471s-3.335 18.053-5.025 25.451c-1.689 7.397-4.846 18.647-7.015 25-2.169 6.352-7.098 17.974-10.954 25.826s-9.713 18.316-13.016 23.253c-3.302 4.937-9.634 12.812-14.071 17.5-4.437 4.687-11.671 11.237-16.075 14.556s-11.529 7.804-15.834 9.969c-4.306 2.164-11.66 5.046-16.343 6.403-4.802 1.392-12.339 2.678-17.282 2.95"
++      <text
++        x="465"
++        y="172"
++        textAnchor="middle"
++        textLength="880"
++        lengthAdjust="spacingAndGlyphs"
++        fontFamily="ui-rounded, system-ui, sans-serif"
++        fontWeight="900"
++        fontSize="190"
++        strokeWidth="30"
++        strokeLinejoin="round"
++        paintOrder="stroke"
+         className="logo-primary"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M794.895 327.28c6.081-.334 14.743-1.812 20.634-3.52 5.564-1.612 13.776-4.83 18.906-7.409 5.138-2.583 13.023-7.547 18.123-11.391 5.1-3.842 12.95-10.951 17.941-16.224 5.005-5.287 11.865-13.818 15.646-19.471 3.714-5.551 9.884-16.575 14.012-24.981 4.121-8.393 9.296-20.592 11.686-27.592 2.343-6.862 5.64-18.614 7.443-26.507 1.757-7.697 4.08-19.458 5.206-26.38 1.139-6.995 2.618-19.283 3.327-27.608s1.325-20.404 1.378-27.155c.06-7.529-.579-16.327-1.646-21.163-1.104-5.005-3.717-11.686-6.266-15.957-3.006-5.036-7.649-9.992-12.404-13.174-4.228-2.83-10.739-5.546-15.766-6.59-4.766-.989-11.385-1.308-16.293-.795-4.921.514-11.203 2.168-15.225 4.115-4.279 2.07-9.702 6.436-13.37 10.515-3.703 4.118-7.633 10.46-9.499 15.418-1.111 2.953-2.44 7.392-3.437 11.357a53 53 0 0 0-.93-2.146c-2.378-5.159-6.389-11.597-9.593-15.237-3.34-3.795-8.313-7.896-12.299-9.93-3.458-1.763-8.691-3.511-12.651-4.251-4.587-.857-10.601-.813-15.73.013-4.673.752-10.636 2.547-14.372 4.418-3.492 1.75-7.805 4.662-10.461 7.128-2.963 2.751-6.322 7.45-8.382 11.487-2.076 4.07-4.115 10.813-4.994 16.138-.892 5.399-1.156 13.075-.708 19.341.397 5.547 2.129 16.81 3.91 25.633 1.762 8.732 4.864 21.153 7.005 28.006 2.066 6.615 5.828 17.468 8.435 24.338 2.615 6.894 7.239 17.988 10.369 24.881a142 142 0 0 1 2.103 4.882c-5.67 1.388-12.419 3.551-16.105 5.238-4.308 1.972-9.964 5.776-13.561 9.092-4.063 3.745-8.185 9.472-10.304 14.398-2.873 6.678-3.481 11.112-2.936 19.614.366 5.714 1.837 12.972 3.664 17.738 2.149 5.605 5.984 11.434 10.705 16.533 4.395 4.747 10.295 9.403 15.23 11.818 4.121 2.016 10.005 4.029 14.103 4.77 4.017.725 11.218.934 17.106.61m-14.439-15.371c2.667.482 8.794.659 13.616.394 4.943-.272 12.48-1.558 17.281-2.95 4.684-1.357 12.038-4.239 16.344-6.403 4.305-2.165 11.43-6.651 15.834-9.969 4.404-3.319 11.638-9.869 16.075-14.556 4.437-4.688 10.769-12.562 14.071-17.5 3.303-4.937 9.16-15.401 13.016-23.253s8.785-19.474 10.954-25.826 5.326-17.602 7.015-25 3.951-18.851 5.025-25.451 2.508-18.512 3.186-26.471c.679-7.96 1.275-19.66 1.325-26 .051-6.501-.513-14.27-1.295-17.814-.762-3.457-2.787-8.632-4.498-11.5-1.884-3.156-4.989-6.47-7.866-8.396-2.615-1.75-7.327-3.715-10.473-4.368-3.24-.673-8.305-.918-11.685-.564-3.281.343-7.892 1.556-10.248 2.697-2.356 1.14-6.294 4.31-8.752 7.043-2.482 2.76-5.422 7.504-6.614 10.671-1.179 3.136-2.809 8.852-3.621 12.702s-2.514 15.481-3.782 25.846c-1.97 16.102-2.617 19.157-4.446 20.986-1.661 1.661-2.529 1.907-3.877 1.097-.955-.574-2.776-3.114-4.048-5.644-1.279-2.547-3.798-11.98-5.642-21.129-2.24-11.118-4.405-18.86-6.612-23.65-1.806-3.916-5.059-9.139-7.23-11.605s-5.706-5.382-7.856-6.479c-2.15-1.096-6.015-2.387-8.59-2.868-2.781-.52-7.078-.489-10.59.077-3.25.523-7.767 1.883-10.039 3.02s-5.408 3.257-6.972 4.71c-1.564 1.451-3.916 4.742-5.228 7.312s-2.911 7.864-3.555 11.764c-.69 4.175-.914 10.683-.546 15.827.343 4.805 1.987 15.486 3.651 23.736 1.665 8.25 4.644 20.175 6.62 26.5s5.639 16.896 8.141 23.49c2.502 6.595 7.003 17.395 10.003 24s5.688 13.877 5.974 16.159c.448 3.574.192 4.361-1.848 5.674-1.303.838-6.418 2.477-11.366 3.641-4.949 1.164-11.328 3.183-14.176 4.487-2.847 1.303-7.185 4.221-9.639 6.483-2.541 2.342-5.421 6.343-6.691 9.295-1.86 4.324-2.15 6.435-1.746 12.727.274 4.272 1.445 10.053 2.701 13.329 1.414 3.686 4.208 7.934 7.705 11.712 3.22 3.477 7.69 7.004 10.816 8.534 2.931 1.433 7.511 3.001 10.178 3.483"
+-        className="logo-stroke"
+-      />
+-      <path
+-        fillRule="evenodd"
+-        clipRule="evenodd"
+-        d="M846.568 271.613c-1.936.361-2.92.035-3.361-1.112-.436-1.137 2.043-4.41 8.277-10.932 4.895-5.12 11.039-12.556 13.653-16.523s6.518-11.018 8.675-15.665c2.157-4.648 6.215-14.84 9.016-22.648s6.158-18.588 7.457-23.954c1.3-5.366 2.924-15.003 3.609-21.416.846-7.916 1.677-11.825 2.591-12.175.74-.284 2.015.039 2.833.718.883.733 1.48 2.91 1.47 5.362-.01 2.27-.653 8.001-1.429 12.736-.777 4.735-2.331 12.385-3.455 17s-3.442 12.666-5.15 17.891-4.936 14-7.174 19.5c-2.237 5.5-5.528 12.925-7.313 16.5-1.784 3.575-5.269 9.2-7.744 12.5s-7.812 9.534-11.859 13.853c-4.706 5.023-8.346 8.038-10.096 8.365m-310.634-8.718c-1.053 0-2.186-.707-2.518-1.572s-.185-3.452.325-5.75c.511-2.298 1.376-6.674 1.922-9.726.547-3.051 1.547-11.826 2.223-19.5.811-9.207 1.021-22.284.616-38.452-.392-15.647-1.189-27.571-2.206-33-.875-4.675-2.458-11.42-3.516-14.989-1.732-5.84-1.77-6.641-.385-8 1.375-1.35 1.732-1.276 3.347.693.995 1.211 2.762 5.711 3.929 10s2.908 14.096 3.872 21.796c1.068 8.525 1.755 20.844 1.758 31.5.002 9.625-.565 23.666-1.26 31.202s-1.935 17.661-2.755 22.5-1.929 9.811-2.464 11.048c-.536 1.238-1.835 2.25-2.888 2.25m-294.265-13.209c-.994.19-2.496-1.077-3.822-3.223-1.202-1.945-2.04-4.556-1.864-5.802.177-1.246.979-2.266 1.782-2.266s2.51 1.557 3.792 3.46 2.201 4.374 2.04 5.49c-.16 1.116-1.028 2.17-1.928 2.341M41.805 238.895c-.415 0-1.236-.58-1.825-1.289s-1.518-3.282-2.065-5.717c-.686-3.056-.665-4.825.07-5.711.586-.705 1.65-1.283 2.365-1.283s1.742 1.463 2.282 3.25c.54 1.788 1.232 4.352 1.536 5.698s.067 3.034-.527 3.75-1.42 1.302-1.836 1.302m547.25-10.182c-1.564.224-2.557-.398-3.323-2.079-.601-1.319-.943-3.708-.76-5.31.208-1.822.995-3.037 2.102-3.247 1.242-.236 2.226.759 3.304 3.339.845 2.022 1.394 4.419 1.221 5.327s-1.318 1.795-2.544 1.97m141.035-9.003c-1.707.243-2.374-.321-2.911-2.461-.383-1.526-.395-28.218-.027-59.315s1.121-61.939 1.673-68.539c.553-6.6 1.43-14.884 1.951-18.408.52-3.525 1.366-6.83 1.88-7.343.579-.579 1.738-.504 3.047.197 1.761.942 2.017 1.75 1.536 4.842-.318 2.042-1.004 7.312-1.524 11.712s-1.161 28.7-1.426 54-.819 54.775-1.232 65.5c-.737 19.105-.797 19.506-2.967 19.815m-504.528-1.815c-1.63 0-2.814-.83-3.578-2.507-.628-1.379-1.889-6.591-2.803-11.581-1.255-6.862-1.511-12.043-1.049-21.243.353-7.034 1.405-14.984 2.493-18.839 1.035-3.669 3.462-9.969 5.392-14s5.564-10.098 8.074-13.481c2.511-3.384 7.326-8.449 10.7-11.257 3.374-2.809 10.27-7.09 15.325-9.515 5.054-2.424 12.42-5.119 16.368-5.988 3.949-.869 7.886-1.309 8.75-.978.864.332 1.571 1.465 1.571 2.518s-1.012 2.337-2.25 2.853c-1.237.517-5.621 1.909-9.742 3.093-4.121 1.185-9.628 3.185-12.239 4.444-2.611 1.26-7.703 4.399-11.315 6.977-3.612 2.577-8.582 7.233-11.044 10.345s-5.801 8.359-7.418 11.659c-1.618 3.3-4.114 10.14-5.547 15.199-1.842 6.507-2.654 11.92-2.775 18.5-.093 5.116.464 12.676 1.24 16.801.775 4.125 1.606 9.638 1.846 12.25.413 4.486.302 4.75-1.999 4.75M32.566 201.708c-1.076.204-2.09-.555-2.66-1.992-.507-1.276-1.632-7.496-2.5-13.821-.87-6.325-2.039-16.45-2.6-22.5s-1.311-20.544-1.668-32.21c-.413-13.501-.206-27.131.57-37.5.67-8.96 1.892-21.185 2.715-27.169.823-5.983 2.585-14.308 3.915-18.5 1.33-4.191 4.004-9.964 5.94-12.827 2.053-3.036 5.386-6.3 7.996-7.829 2.462-1.442 5.276-2.468 6.253-2.28s1.778 1.091 1.778 2.006c0 .916-1.866 3.016-4.147 4.668-2.28 1.653-5.285 4.498-6.675 6.323s-3.657 6.693-5.038 10.818c-1.38 4.125-3.201 12.45-4.048 18.5-.846 6.05-2 16.762-2.565 23.805s-1.027 17.905-1.027 24.139.46 19.372 1.024 29.195c.562 9.824 1.934 25.046 3.047 33.827s1.89 17.553 1.727 19.492c-.203 2.405-.85 3.63-2.037 3.855m548.162-2.813c-.373 0-1.247-.685-1.941-1.522-.946-1.14-1.118-4.848-.684-14.75.411-9.371 1.328-16.144 3.145-23.228 1.411-5.5 4.417-13.705 6.679-18.234 2.453-4.91 6.547-10.889 10.142-14.813 3.316-3.618 8.55-8.199 11.632-10.181s8.754-5.06 12.604-6.842c3.85-1.781 10.273-4.229 14.272-5.438 5.823-1.762 7.567-1.956 8.75-.974.813.675 1.478 1.792 1.478 2.483s-1.237 1.714-2.75 2.272c-1.512.559-5.555 1.985-8.983 3.169s-8.603 3.203-11.5 4.487c-2.897 1.283-8.096 4.462-11.553 7.064s-8.366 7.268-10.907 10.369-5.852 8.338-7.358 11.638c-1.507 3.3-3.715 8.925-4.907 12.5s-2.815 9.802-3.605 13.838-1.437 11.483-1.437 16.55c0 5.832-.44 9.652-1.2 10.412-.66.66-1.505 1.2-1.877 1.2m203.323-35.18c-1.24.176-2.468-.274-2.728-1s-.752-3.142-1.091-5.368c-.47-3.081-.225-4.375 1.028-5.414 1.403-1.165 1.886-1.125 3.281.269 1.032 1.033 1.659 3.396 1.699 6.414.058 4.221-.198 4.817-2.189 5.099m-385.154-1.82c-1.076 0-2.21-.798-2.52-1.773-.309-.975-.122-3.307.415-5.182.538-1.876 1.361-3.793 1.828-4.26.468-.468 1.601-.563 2.518-.211 1.012.389 1.667 1.751 1.667 3.468 0 1.555-.439 3.982-.975 5.393-.589 1.548-1.752 2.565-2.933 2.565m3.788-25.507c-.858.329-2.119-.077-2.804-.901-.962-1.16-1-3.07-.17-8.426.592-3.81 1.937-9.694 2.989-13.077 1.053-3.382 3.135-7.75 4.626-9.705s4.121-4.414 5.845-5.465 4.324-1.913 5.777-1.915c1.547-.002 2.908.687 3.283 1.663.352.917.287 2.014-.143 2.437-.431.424-1.959 1.214-3.397 1.757s-4.022 2.694-5.742 4.781c-1.721 2.087-3.795 5.834-4.61 8.326s-1.99 7.907-2.612 12.032-1.211 7.589-1.307 7.697c-.097.109-.877.467-1.735.796m374.183-3.493c-1.096 0-2.539-1.012-3.206-2.25s-1.409-6.975-1.647-12.75c-.25-6.041.037-12.241.676-14.599.61-2.254 2.134-5.619 3.386-7.476s3.824-4.421 5.717-5.697c1.923-1.295 4.557-2.189 5.968-2.023 1.42.166 2.666 1.036 2.847 1.987.199 1.052-.793 2.268-2.623 3.214-1.618.837-4.109 2.909-5.535 4.603-1.426 1.695-3.123 4.851-3.771 7.013-.803 2.681-.961 7.758-.498 15.955.654 11.57.604 12.023-1.314 12.023"
+-        fill="#F9C5E8"
+-      />
++        stroke="var(--color-wordmark-stroke)"
++      >
++        {APP_NAME}
++      </text>
+     </svg>
+   );
+ };
+diff --git a/src/components/settings/about/AboutSettings.tsx b/src/components/settings/about/AboutSettings.tsx
+index c91c6a1fd169307b307d45712963b92695872c59..1feb4cf64924ca0c9cc864ca52af909330036550 100644
+--- a/src/components/settings/about/AboutSettings.tsx
++++ b/src/components/settings/about/AboutSettings.tsx
+@@ -29,14 +29,6 @@ export const AboutSettings: React.FC = () => {
+     fetchVersion();
+   }, []);
+ 
+-  const handleDonateClick = async () => {
+-    try {
+-      await openUrl("https://handy.computer/donate");
+-    } catch (error) {
+-      console.error("Failed to open donate link:", error);
+-    }
+-  };
+-
+   return (
+     <div className="max-w-3xl w-full mx-auto space-y-6">
+       <SettingsGroup title={t("settings.about.title")}>
+@@ -53,16 +45,6 @@ export const AboutSettings: React.FC = () => {
+ 
+         <ShowWhatsNewOnUpdate descriptionMode="tooltip" grouped={true} />
+ 
+-        <SettingContainer
+-          title={t("settings.about.supportDevelopment.title")}
+-          description={t("settings.about.supportDevelopment.description")}
+-          grouped={true}
+-        >
+-          <Button variant="primary" size="md" onClick={handleDonateClick}>
+-            {t("settings.about.supportDevelopment.button")}
+-          </Button>
+-        </SettingContainer>
+-
+         <SettingContainer
+           title={t("settings.about.sourceCode.title")}
+           description={t("settings.about.sourceCode.description")}
+@@ -80,19 +62,6 @@ export const AboutSettings: React.FC = () => {
+         <AppDataDirectory descriptionMode="tooltip" grouped={true} />
+         <LogDirectory grouped={true} />
+       </SettingsGroup>
+-
+-      <SettingsGroup title={t("settings.about.acknowledgments.title")}>
+-        <SettingContainer
+-          title={t("settings.about.acknowledgments.ggml.title")}
+-          description={t("settings.about.acknowledgments.ggml.description")}
+-          grouped={true}
+-          layout="stacked"
+-        >
+-          <div className="text-sm text-ink-3">
+-            {t("settings.about.acknowledgments.ggml.details")}
+-          </div>
+-        </SettingContainer>
+-      </SettingsGroup>
+     </div>
+   );
+ };
+diff --git a/src/components/shared/modelTable/columns.tsx b/src/components/shared/modelTable/columns.tsx
+index adc2fe78208a36f9006ad406acbdefb9fdd600f9..589289287bf6fd7bacf37a590b13d7ff96725d5d 100644
+--- a/src/components/shared/modelTable/columns.tsx
++++ b/src/components/shared/modelTable/columns.tsx
+@@ -1,6 +1,6 @@
+ import React from "react";
+ import { useTranslation } from "react-i18next";
+-import type { CatalogModel } from "@handy-computer/models";
++import type { GradedModel } from "@/lib/models/catalog";
+ import { Tooltip } from "@/components/ui/Tooltip";
+ import { GradeChip } from "@/components/shared/GradeChip";
+ import { SpeedBars, speedLevel } from "@/components/shared/SpeedBars";
+@@ -23,10 +23,10 @@ export const isDense = (langs: string[]) =>
+ /** The grade, speed and size columns: the same grid in heads and rows. */
+ export const columnsClass = (langs: string[]) =>
+   gradeMode(langs) === "overall"
+-    ? "grid-cols-[44px_40px_52px] gap-x-[6px]"
++    ? "grid-cols-[44px_42px_52px] gap-x-[6px]"
+     : isDense(langs)
+-      ? "grid-cols-[repeat(var(--n),26px)_36px_50px] gap-x-[3px]"
+-      : "grid-cols-[repeat(var(--n),32px)_40px_52px] gap-x-[6px]";
++      ? "grid-cols-[repeat(var(--n),26px)_42px_50px] gap-x-[3px]"
++      : "grid-cols-[repeat(var(--n),32px)_42px_52px] gap-x-[6px]";
+ 
+ export const columnsStyle = (langs: string[]) =>
+   ({ "--n": langs.length }) as React.CSSProperties;
+@@ -64,12 +64,25 @@ export const Codes: React.FC<{ langs: string[]; vt?: VtName }> = ({
+           </span>
+         ))
+       ) : (
+-        <span className={CODE_CLASS} title={t("modelTable.accuracy")}>
++        <span
++          className={`max-w-full truncate ${CODE_CLASS}`}
++          title={t("modelTable.accuracy")}
++        >
+           {t("modelTable.allLanguages")}
+         </span>
+       )}
+-      <span className={CODE_CLASS}>{t("modelTable.speed")}</span>
+-      <span className={CODE_CLASS}>{t("modelTable.size")}</span>
++      <span
++        className={`max-w-full truncate ${CODE_CLASS}`}
++        title={t("modelTable.speed")}
++      >
++        {t("modelTable.speed")}
++      </span>
++      <span
++        className={`max-w-full truncate ${CODE_CLASS}`}
++        title={t("modelTable.size")}
++      >
++        {t("modelTable.size")}
++      </span>
+     </span>
+   );
+ };
+@@ -77,7 +90,7 @@ export const Codes: React.FC<{ langs: string[]; vt?: VtName }> = ({
+ /** Tooltip for a grade chip: what the letter means, or why there's no grade. */
+ export const GradeTip: React.FC<{
+   grading: Grading;
+-  model: CatalogModel | undefined;
++  model: GradedModel | undefined;
+   /** The languages the chip grades: one, or all of yours. */
+   langs: string[];
+   children: React.ReactElement;
+@@ -151,7 +164,7 @@ export const useSpeedWords = () => {
+ /** Tooltip for the speed bars, shaped like the grade hint. */
+ export const SpeedTip: React.FC<{
+   grading: Grading;
+-  model: CatalogModel | undefined;
++  model: GradedModel | undefined;
+   /** It previews your words while you talk. */
+   streaming: boolean;
+   className?: string;
+@@ -187,7 +200,7 @@ export const SpeedTip: React.FC<{
+ /** A row's grade, speed and size cells. */
+ export const Values: React.FC<{
+   grading: Grading;
+-  model: CatalogModel | undefined;
++  model: GradedModel | undefined;
+   streaming: boolean;
+   sizeMb: number;
+   vt?: VtName;
+diff --git a/src/components/shared/modelTable/context.ts b/src/components/shared/modelTable/context.ts
+index 9a86b36544e121499cd7de26dce41bea4769fac1..c8c6702e56ba893cbe3f7f5685e3dae16b76344e 100644
+--- a/src/components/shared/modelTable/context.ts
++++ b/src/components/shared/modelTable/context.ts
+@@ -1,5 +1,5 @@
+ import { createContext, useContext } from "react";
+-import type { CatalogModel } from "@handy-computer/models";
++import type { GradedModel } from "@/lib/models/catalog";
+ import type { Grading } from "@/lib/models/grading";
+ 
+ /** Curated (onboarding offers it), catalog (untested), custom or legacy. */
+@@ -16,8 +16,8 @@ export interface TableModel {
+   sizeMb: number;
+   quant: string | null;
+   kind: ModelKind;
+-  /** Its catalog entry, which grades it; none for custom and legacy. */
+-  model?: CatalogModel;
++  /** Its grading data; none for custom and legacy. */
++  model?: GradedModel;
+ }
+ 
+ interface TableContext {
+diff --git a/src/components/shared/modelTable/tableModel.ts b/src/components/shared/modelTable/tableModel.ts
+index 53f51e4b9b3ce07091aca1d08bb04342543584e7..becf674de28531a458c89f2a727961496675586c 100644
+--- a/src/components/shared/modelTable/tableModel.ts
++++ b/src/components/shared/modelTable/tableModel.ts
+@@ -1,6 +1,7 @@
+ import type { TFunction } from "i18next";
+ import { catalog } from "@handy-computer/models";
+ import type { ModelInfo } from "@/bindings";
++import { tinyAsrGrades } from "@/lib/models/tinyasr";
+ import { repoIdOf } from "@/lib/models/retired";
+ import {
+   getTranslatedModelDescription,
+@@ -10,7 +11,9 @@ import type { TableModel } from "./context";
+ 
+ // Legacy (Url-sourced .bin) models still run from disk but aren't offered.
+ export const isLegacyModel = (model: ModelInfo): boolean =>
+-  typeof model.source === "object" && "Url" in model.source;
++  typeof model.source === "object" &&
++  "Url" in model.source &&
++  model.filename.endsWith(".bin");
+ 
+ // Extract a GGUF quantization label from a filename, if present (e.g. "Q8_0").
+ const quantOf = (filename: string): string | null => {
+@@ -47,6 +50,6 @@ export const toTableModel = (info: ModelInfo, t: TFunction): TableModel => {
+         : model?.curated
+           ? "curated"
+           : "catalog",
+-    model,
++    model: model ?? (info.is_custom ? undefined : tinyAsrGrades(info)),
+   };
+ };
+diff --git a/src/components/update-checker/AutoUpdate.tsx b/src/components/update-checker/AutoUpdate.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..699a98d16003e4aef862f6db7d5b8f1650f12b4d
+--- /dev/null
++++ b/src/components/update-checker/AutoUpdate.tsx
+@@ -0,0 +1,45 @@
++import { useEffect } from "react";
++import { check } from "@tauri-apps/plugin-updater";
++import { relaunch } from "@tauri-apps/plugin-process";
++import { commands } from "../../bindings";
++import { useSettings } from "../../hooks/useSettings";
++import { areModelsLocked } from "../../stores/transcriptionJobsStore";
++import { updateWhenQuiet } from "./updateWhenQuiet";
++
++const EVERY_MS = 6 * 60 * 60 * 1000;
++
++/** Dicktator: sucht beim Start und danach alle sechs Stunden. Zeigt nichts an. */
++const AutoUpdate = () => {
++  const { settings, updateChecksLocked } = useSettings();
++  const enabled =
++    (settings?.update_checks_enabled ?? false) && updateChecksLocked === false;
++
++  useEffect(() => {
++    if (!enabled) return;
++    let running = false;
++    const run = async () => {
++      if (running) return;
++      running = true;
++      try {
++        await updateWhenQuiet({
++          check,
++          relaunch,
++          isBusy: async () =>
++            areModelsLocked() || (await commands.isRecording()),
++          wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
++        });
++      } catch (error) {
++        console.error("Automatic update failed:", error);
++      } finally {
++        running = false;
++      }
++    };
++    void run();
++    const timer = setInterval(() => void run(), EVERY_MS);
++    return () => clearInterval(timer);
++  }, [enabled]);
++
++  return null;
++};
++
++export default AutoUpdate;
+diff --git a/src/components/update-checker/updateWhenQuiet.test.ts b/src/components/update-checker/updateWhenQuiet.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..754ac2f1b839f0fa83357628d9bb23b1410693e4
+--- /dev/null
++++ b/src/components/update-checker/updateWhenQuiet.test.ts
+@@ -0,0 +1,35 @@
++import assert from "node:assert/strict";
++import { updateWhenQuiet } from "./updateWhenQuiet";
++
++const run = async (busy: boolean[], available = true) => {
++  const log: string[] = [];
++  const step = (name: string) => async () => {
++    log.push(name);
++  };
++  const done = await updateWhenQuiet({
++    check: async () =>
++      available
++        ? { download: step("download"), install: step("install") }
++        : null,
++    relaunch: step("relaunch"),
++    isBusy: async () => {
++      const now = busy.shift() ?? false;
++      log.push(now ? "busy" : "quiet");
++      return now;
++    },
++    wait: async () => {},
++  });
++  return { done, log: log.join(" ") };
++};
++const END = "quiet quiet quiet quiet install relaunch";
++
++// Ohne neue Fassung passiert nichts
++assert.deepEqual(await run([], false), { done: false, log: "" });
++// Einspielen und neu starten erst nach vier Mal Ruhe
++assert.deepEqual(await run([]), { done: true, log: `download ${END}` });
++// Ein Diktat dazwischen: Das Warten fängt von vorn an
++assert.equal(
++  (await run([true, false, false, false, true])).log,
++  `download busy quiet quiet quiet busy ${END}`,
++);
++console.log("updateWhenQuiet: ok");
+diff --git a/src/components/update-checker/updateWhenQuiet.ts b/src/components/update-checker/updateWhenQuiet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..995e02049643cb819a1bf1148e38c857c19988e2
+--- /dev/null
++++ b/src/components/update-checker/updateWhenQuiet.ts
+@@ -0,0 +1,33 @@
++/** Dicktator: holt neue Fassungen von allein und startet erst neu, wenn gerade nichts läuft. */
++export interface UpdateDeps {
++  check: () => Promise<{
++    download: () => Promise<void>;
++    install: () => Promise<void>;
++  } | null>;
++  relaunch: () => Promise<void>;
++  isBusy: () => Promise<boolean>;
++  wait: (ms: number) => Promise<void>;
++}
++
++const PAUSE_MS = 30_000;
++/** So oft hintereinander muss Ruhe sein: Nach dem Loslassen der Taste wird noch übersetzt und eingefügt. */
++const QUIET_CHECKS = 4;
++
++/** Ergebnis: true, wenn eine neue Fassung eingespielt wurde. */
++export const updateWhenQuiet = async ({
++  check,
++  relaunch,
++  isBusy,
++  wait,
++}: UpdateDeps): Promise<boolean> => {
++  const update = await check();
++  if (!update) return false;
++  await update.download();
++  for (let quiet = 0; quiet < QUIET_CHECKS; ) {
++    await wait(PAUSE_MS);
++    quiet = (await isBusy()) ? 0 : quiet + 1;
++  }
++  await update.install();
++  await relaunch();
++  return true;
++};
+diff --git a/src/i18n/index.ts b/src/i18n/index.ts
+index 107e7ce0010b7e9867a867b9fdf1327abd30ce7d..008086adc952605541a69c431661705d407eda40 100644
+--- a/src/i18n/index.ts
++++ b/src/i18n/index.ts
+@@ -3,6 +3,7 @@ import { initReactI18next } from "react-i18next";
+ import { locale } from "@tauri-apps/plugin-os";
+ import { LANGUAGE_METADATA } from "./languages";
+ import { commands } from "@/bindings";
++import { APP_NAME } from "@/lib/appName";
+ import {
+   getLanguageDirection,
+   updateDocumentDirection,
+@@ -10,17 +11,21 @@ import {
+ } from "@/lib/utils/rtl";
+ 
+ // Auto-discover translation files using Vite's glob import
+-const localeModules = import.meta.glob<{ default: Record<string, unknown> }>(
+-  "./locales/*/translation.json",
+-  { eager: true },
+-);
++const localeModules = import.meta.glob<string>("./locales/*/translation.json", {
++  eager: true,
++  query: "?raw",
++  import: "default",
++});
+ 
+ // Build resources from discovered locale files
+ const resources: Record<string, { translation: Record<string, unknown> }> = {};
+ for (const [path, module] of Object.entries(localeModules)) {
+   const langCode = path.match(/\.\/locales\/(.+)\/translation\.json/)?.[1];
+   if (langCode) {
+-    resources[langCode] = { translation: module.default };
++    // Die Texte von Handy bleiben unverändert (sonst Konflikte bei jeder neuen Fassung), der Name wird beim Laden getauscht
++    resources[langCode] = {
++      translation: JSON.parse(module.replace(/\bHandy\b/g, APP_NAME)),
++    };
+   }
+ }
+ 
+diff --git a/src/i18n/locales/de/translation.json b/src/i18n/locales/de/translation.json
+index cadc7b5eb6169c982868de22303bbcb0ae16655f..fa33e3c16b4a253afe3576890eaa5624ed88cc05 100644
+--- a/src/i18n/locales/de/translation.json
++++ b/src/i18n/locales/de/translation.json
+@@ -270,7 +270,7 @@
+       "accurate": "Genauer",
+       "fromAll": "Aus allen Modellen"
+     },
+-    "speed": "Geschwindigkeit",
++    "speed": "Tempo",
+     "size": "Größe",
+     "accuracy": "Genauigkeit",
+     "search": "Modelle suchen",
+diff --git a/src/lib/appName.ts b/src/lib/appName.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..32b1397ebd9fa47f531890fbd936f0cde38de455
+--- /dev/null
++++ b/src/lib/appName.ts
+@@ -0,0 +1,4 @@
++import conf from "../../src-tauri/tauri.diktat.conf.json";
++
++/** Einzige Quelle des Namens: productName, den nimmt auch macOS. */
++export const APP_NAME = conf.productName;
+diff --git a/src/lib/models/catalog.ts b/src/lib/models/catalog.ts
+index c1eac583e6f10d048f650e15fb346a4c9756ac07..bc873d97c005ebb56a9dd0fb016f57aad95c0483 100644
+--- a/src/lib/models/catalog.ts
++++ b/src/lib/models/catalog.ts
+@@ -15,6 +15,14 @@ import type { GradeLetter } from "@/components/shared/GradeChip";
+ 
+ export type { CatalogModel, MachineTier };
+ 
++export type GradedModel =
++  | CatalogModel
++  | {
++      id: string;
++      languages: readonly string[];
++      fleurs: Readonly<Record<string, number>>;
++    };
++
+ const M = catalog.methodology;
+ 
+ /** Curated speech models. */
+@@ -24,10 +32,14 @@ export const CURATED_ASR: CatalogModel[] = catalog.curatedModels.filter(
+ 
+ /** Measured word (or character) error for one language, in percent. */
+ export const errorFor = (
+-  model: CatalogModel,
++  model: GradedModel,
+   language: string,
+-): number | undefined =>
+-  catalog.data.results[model.id]?.accuracy[languageIdentity(language)]?.error;
++): number | undefined => {
++  const code = languageIdentity(language);
++  return "fleurs" in model
++    ? model.fleurs[code]
++    : catalog.data.results[model.id]?.accuracy[code]?.error;
++};
+ 
+ export interface Grade {
+   letter: GradeLetter;
+@@ -45,12 +57,11 @@ export const GRADE_CEILINGS = { A: 5, B: 10, C: 20, D: 30 } as const;
+ // The package writes the minus as a hyphen; the design sets a real minus.
+ const minus = (label: string) => label.replace("-", "−");
+ 
+-export const gradeFor = (model: CatalogModel, language: string): Grade => {
++export const gradeFor = (model: GradedModel, language: string): Grade => {
+   if (!modelMatchesLanguage(model, language))
+     return { letter: "none", label: "—", unsupported: true };
+-  const grade = catalog.languageAccuracyGrade(model, language);
+-  if (!grade) return { letter: "none", label: "?" };
+-  return { letter: grade.letter, label: minus(grade.label) };
++  const error = errorFor(model, language);
++  return error == null ? { letter: "none", label: "?" } : gradeForError(error);
+ };
+ 
+ /** The grade for an error in percent (an average over several languages). */
+diff --git a/src/lib/models/grading.ts b/src/lib/models/grading.ts
+index 70b205aa32020fbdf81981043ea6f4a631137f16..a1fadd243fad233489e87914bf3129ee108e9b01 100644
+--- a/src/lib/models/grading.ts
++++ b/src/lib/models/grading.ts
+@@ -10,23 +10,24 @@ import {
+   gradeFor,
+   gradeForError,
+   type Grade,
++  type GradedModel,
+   type PickRole,
+ } from "./catalog";
+ 
+ /**
+  * Grades models for the user's languages on this machine's tier. Shared by
+- * onboarding and the Models page; models without a catalog entry are ungraded.
++ * onboarding and the Models page; models without measurements are ungraded.
+  */
+ export interface Grading {
+   langs: string[];
+   tier: MachineTier;
+-  roleOf: (m: CatalogModel | undefined) => PickRole | null;
+-  grade: (m: CatalogModel | undefined, language: string) => Grade;
++  roleOf: (m: GradedModel | undefined) => PickRole | null;
++  grade: (m: GradedModel | undefined, language: string) => Grade;
+   /** One grade over all your languages; "—" when it misses one. */
+-  overall: (m: CatalogModel | undefined) => Grade;
+-  wait: (m: CatalogModel | undefined) => number | undefined;
++  overall: (m: GradedModel | undefined) => Grade;
++  wait: (m: GradedModel | undefined) => number | undefined;
+   /** Your languages it doesn't hear. */
+-  missing: (m: CatalogModel | undefined) => string[];
++  missing: (m: GradedModel | undefined) => string[];
+ }
+ 
+ const UNGRADED: Grade = { letter: "none", label: "?" };
+@@ -37,7 +38,7 @@ export const makeGrading = (
+   picks: { model: CatalogModel; role: PickRole }[],
+ ): Grading => {
+   const roles = new Map(picks.map((p) => [p.model.id, p.role]));
+-  const missing = (m: CatalogModel | undefined) =>
++  const missing = (m: GradedModel | undefined) =>
+     m ? langs.filter((l) => !modelMatchesLanguage(m, l)) : [];
+   return {
+     langs,
+@@ -50,14 +51,15 @@ export const makeGrading = (
+       const error = averageError(m, langs);
+       return error == null ? UNGRADED : gradeForError(error);
+     },
+-    wait: (m) => (m ? catalog.modelWaitSeconds(m, tier) : undefined),
++    wait: (m) =>
++      m && !("fleurs" in m) ? catalog.modelWaitSeconds(m, tier) : undefined,
+     missing,
+   };
+ };
+ 
+ /** The average error over these languages, when every one is measured. */
+ export const averageError = (
+-  m: CatalogModel,
++  m: GradedModel,
+   langs: string[],
+ ): number | null => {
+   const errors = langs.map((l) => errorFor(m, l));
+diff --git a/src/lib/models/tinyasr.test.ts b/src/lib/models/tinyasr.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0571e66ad3ef5c34f16945c068e02416f6e0b708
+--- /dev/null
++++ b/src/lib/models/tinyasr.test.ts
+@@ -0,0 +1,22 @@
++import assert from "node:assert/strict";
++import { makeGrading } from "./grading";
++import { tinyAsrGrades } from "./tinyasr";
++
++const pack = (name: string) =>
++  tinyAsrGrades({
++    id: `tinyasr-${name}`,
++    source: {
++      Url: { url: `https://example.org/${name}.tzf.gz`, sha256: null },
++    },
++    supported_languages: name.split("-"),
++  });
++
++const grading = makeGrading(["ru", "en"], "cpu", []);
++const model = pack("en-ru-uk");
++assert.equal(grading.grade(model, "ru").label, "B+");
++assert.equal(grading.grade(model, "en").label, "B");
++assert.equal(grading.grade(model, "de").label, "—");
++assert.equal(grading.wait(model), undefined);
++
++// English was measured only on the EN-RU-UK pack.
++assert.equal(grading.grade(pack("en-es-it-pt"), "en").label, "?");
+diff --git a/src/lib/models/tinyasr.ts b/src/lib/models/tinyasr.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..60183c8de21877745a775d7a207f1262f0b5485a
+--- /dev/null
++++ b/src/lib/models/tinyasr.ts
+@@ -0,0 +1,72 @@
++import type { ModelInfo } from "@/bindings";
++
++// FLEURS error percentages (WER or CER) from the same revision as the packs.
++// https://github.com/dkaraush/tinyasr/blob/fe093cb214523821999dc66caca0a5ba0d87c07e/benchmark.html
++// Only the pack listed for each language in the upstream README was scored.
++// Do not transfer scores to other packs or combine separate Kurdish dialects.
++const FLEURS: Record<string, Record<string, number>> = {
++  "tinyasr-am": { am: 17.79 },
++  "tinyasr-ar": { ar: 5.03 },
++  "tinyasr-be": { be: 10.58 },
++  "tinyasr-bg-sr-hr-bs-sl-mk": {
++    bg: 9.24,
++    sr: 6.42,
++    hr: 8.67,
++    bs: 8.21,
++    sl: 10.29,
++    mk: 6.04,
++  },
++  "tinyasr-bn": { bn: 14.45 },
++  "tinyasr-el": { el: 10.61 },
++  "tinyasr-en-es-it-pt": { es: 5.74, it: 4.88, pt: 6.53 },
++  "tinyasr-en-km": { km: 8.63 },
++  "tinyasr-en-ru-uk": { en: 7.77, ru: 5.11, uk: 6.55 },
++  "tinyasr-fa": { fa: 5.48 },
++  "tinyasr-fr-de": { fr: 8.82, de: 7.67 },
++  "tinyasr-gu-bn-pa-si-or-as": { gu: 17.56, pa: 16.56, or: 19.67, as: 19.53 },
++  "tinyasr-he": { he: 20.33 },
++  "tinyasr-hi-mr-ur": { hi: 10.37, mr: 18.16, ur: 13.1 },
++  "tinyasr-hu-fi-et": { hu: 13.56, fi: 9.06, et: 9.65 },
++  "tinyasr-id-ms": { id: 5.89, ms: 8.49 },
++  "tinyasr-ja": { ja: 7.71 },
++  "tinyasr-ka-hy": { ka: 13.23, hy: 13.51 },
++  "tinyasr-kk-ky": { kk: 7.87, ky: 10.38 },
++  "tinyasr-ko": { ko: 5.51 },
++  "tinyasr-lt-lv": { lt: 12.08, lv: 6.82 },
++  "tinyasr-mn": { mn: 11.89 },
++  "tinyasr-my": { my: 6.77 },
++  "tinyasr-nl-sv-no-da-is-af": {
++    nl: 11.35,
++    sv: 14.52,
++    nb: 9.51,
++    da: 16.8,
++    is: 10.76,
++    af: 18.8,
++  },
++  "tinyasr-pl-cs-sk": { pl: 6.98, cs: 7.5, sk: 5.61 },
++  "tinyasr-ro-sq": { ro: 10.92 },
++  "tinyasr-ta-te-kn-ml": { ta: 25.0, te: 21.22, kn: 19.01, ml: 18.71 },
++  "tinyasr-tg": { tg: 11.81 },
++  "tinyasr-th-lo": { th: 8.67, lo: 15.0 },
++  "tinyasr-tr-az": { tr: 7.55, az: 10.56 },
++  "tinyasr-uz": { uz: 10.05 },
++  "tinyasr-vi": { vi: 6.78 },
++  "tinyasr-yue": { yue: 11.06 },
++  "tinyasr-zh": { zh: 9.97 },
++};
++
++export function tinyAsrGrades(
++  info: Pick<ModelInfo, "source" | "id" | "supported_languages">,
++) {
++  if (
++    typeof info.source !== "object" ||
++    !("Url" in info.source) ||
++    !info.id.startsWith("tinyasr-")
++  )
++    return undefined;
++  return {
++    id: info.id,
++    languages: info.supported_languages,
++    fleurs: FLEURS[info.id] ?? {},
++  };
++}

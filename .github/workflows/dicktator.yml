@@ -1,0 +1,90 @@
+# Montags: Gibt es eine neue Fassung von Handy, die mindestens 7 Tage alt ist? Dann unsere Änderungen darauf, bauen,
+# prüfen, veröffentlichen. Die Apps holen sie sich selbst. Klappt etwas nicht, wird nichts veröffentlicht, und GitHub
+# schreibt dem Besitzer eine Mail. Von Hand: Actions → Dicktator → Run workflow.
+name: Dicktator
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+concurrency: dicktator
+
+jobs:
+  suchen:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      handy: ${{ steps.neu.outputs.handy }}
+      nummer: ${{ steps.neu.outputs.nummer }}
+      version: ${{ steps.neu.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Neue Fassung suchen
+        id: neu
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash suchen.sh >> "$GITHUB_OUTPUT"
+      # GitHub schaltet Zeitpläne nach 60 Tagen ohne Änderung ab. Das hier hält ihn an.
+      - name: Zeitplan anlassen
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/dicktator.yml/enable"
+
+  bauen:
+    needs: suchen
+    if: needs.suchen.outputs.version != ''
+    strategy:
+      matrix:
+        rechner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.rechner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      HANDY: ${{ needs.suchen.outputs.handy }}
+      NUMMER: ${{ needs.suchen.outputs.nummer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: echo "$HANDY $NUMMER" > fassung
+      - run: bash holen.sh
+      - run: npm install --global bun@1.4.5
+      - name: Stempel und Update-Schlüssel
+        env:
+          STEMPEL_P12: ${{ secrets.STEMPEL_P12 }}
+          STEMPEL_PASSWORT: ${{ secrets.STEMPEL_PASSWORT }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+          UPDATE_PASSWORT: ${{ secrets.UPDATE_PASSWORT }}
+        run: |
+          umask 077; g="$HOME/.config/dicktator"; mkdir -p "$g"
+          base64 --decode <<< "$STEMPEL_P12" > "$g/stempel.p12"
+          printf %s "$STEMPEL_PASSWORT" > "$g/stempel.passwort"
+          printf %s "$UPDATE_KEY" > "$g/update.key"
+          printf %s "$UPDATE_PASSWORT" > "$g/update.passwort"
+      - run: bash bauen.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.rechner }}
+          path: ausgabe/
+          if-no-files-found: error
+
+  veroeffentlichen:
+    needs: [suchen, bauen]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HANDY: ${{ needs.suchen.outputs.handy }}
+      NUMMER: ${{ needs.suchen.outputs.nummer }}
+      VERSION: ${{ needs.suchen.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ausgabe
+          merge-multiple: true
+      - run: bash veroeffentlichen.sh
