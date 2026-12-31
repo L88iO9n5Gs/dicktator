@@ -37,10 +37,8 @@ jobs:
   bauen:
     needs: suchen
     if: needs.suchen.outputs.version != ''
-    strategy:
-      matrix:
-        rechner: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.rechner }}
+    # Nur Intel. Für Apple-Chips: hier zusätzlich auf macos-26 bauen und in veroeffentlichen.sh darwin-aarch64 eintragen
+    runs-on: macos-26-intel
     timeout-minutes: 120
     permissions:
       contents: read
@@ -67,7 +65,7 @@ jobs:
       - run: bash bauen.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.rechner }}
+          name: ausgabe
           path: ausgabe/
           if-no-files-found: error
 
@@ -85,6 +83,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: ausgabe
           path: ausgabe
-          merge-multiple: true
       - run: bash veroeffentlichen.sh

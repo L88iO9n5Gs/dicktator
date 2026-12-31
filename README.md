@@ -10,10 +10,7 @@ es nichts zu tun.
 
 ## Installieren
 
-1. Die passende Datei unter [Releases](../../releases/latest) laden. Welcher Mac es ist, steht unter Apfel-Menü →
-   „Über diesen Mac“:
-   - Chip Apple M1 oder neuer: `Dicktator-aarch64.dmg`
-   - Prozessor Intel: `Dicktator-x86_64.dmg`
+1. `Dicktator-x86_64.dmg` unter [Releases](../../releases/latest) laden. Gebaut wird nur für Macs mit Intel-Prozessor.
 2. Öffnen und Dicktator in „Programme“ ziehen.
 3. Dicktator starten. macOS sperrt das beim ersten Mal, weil die App nicht bei Apple angemeldet ist. Dann:
    Systemeinstellungen → Datenschutz & Sicherheit → nach unten → „Dennoch öffnen“.
