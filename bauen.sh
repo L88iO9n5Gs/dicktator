@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 hier=$PWD; geheim=$HOME/.config/dicktator; version=$(bash version.sh)
+art=x86_64; ziel=$art-apple-darwin # für Intel-Macs, egal auf welchem Mac gebaut wird
 
 # Sprachpaket und Pausen-Erkennung, dieselbe Fassung wie in handy/src-tauri/src/managers/model/tinyasr.rs
 quelle=https://raw.githubusercontent.com/dkaraush/tinyasr/fe093cb214523821999dc66caca0a5ba0d87c07e/models
@@ -40,11 +41,11 @@ cd handy
 bun install --frozen-lockfile
 bun src/components/update-checker/updateWhenQuiet.test.ts
 # --ci: ohne das Anordnen der Symbole im Fenster, dafür müsste das Skript den Finder steuern dürfen
-bun run tauri build --ci --features tinyasr --config src-tauri/tauri.diktat.conf.json \
+bun run tauri build --ci --target $ziel --features tinyasr --config src-tauri/tauri.diktat.conf.json \
     --config "{\"version\":\"$version\"}" -- --locked
 cd "$hier"
 
-art=$(uname -m | sed 's/arm64/aarch64/'); fertig=handy/src-tauri/target/release/bundle
+fertig=handy/src-tauri/target/$ziel/release/bundle
 bash probe.sh "$fertig/macos/Dicktator.app" "$version"
 mkdir -p ausgabe
 cp "$fertig"/dmg/Dicktator_*.dmg "ausgabe/Dicktator-$art.dmg"

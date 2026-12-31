@@ -37,9 +37,10 @@ jobs:
   bauen:
     needs: suchen
     if: needs.suchen.outputs.version != ''
-    # Nur Intel. Für Apple-Chips: hier zusätzlich auf macos-26 bauen und in veroeffentlichen.sh darwin-aarch64 eintragen
-    runs-on: macos-26-intel
-    timeout-minutes: 120
+    # Wie Handy selbst: Die Fassung für Intel-Macs entsteht auf einem Mac mit Apple-Chip. Auf macos-26-intel brach die
+    # Verbindung zum Rechner nach 48 Minuten ab (31.12.2026).
+    runs-on: macos-26
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -62,6 +63,9 @@ jobs:
           printf %s "$STEMPEL_PASSWORT" > "$g/stempel.passwort"
           printf %s "$UPDATE_KEY" > "$g/update.key"
           printf %s "$UPDATE_PASSWORT" > "$g/update.passwort"
+      - run: rustup target add x86_64-apple-darwin
+      # Damit läuft die fertige Intel-App hier für die Probe
+      - run: softwareupdate --install-rosetta --agree-to-license
       - run: bash bauen.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
