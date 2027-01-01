@@ -79,6 +79,134 @@ index 241ad73f22296042b358a59f773b361fef6d258a..e399e79ac82cf887f55a0b1e4d760129
  # Per-platform backend features are added in the target tables (Cargo unifies
  # features, so `serde` here applies to every platform).
  transcribe-cpp = { version = "0.6.0", default-features = false, features = [
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index 05640728b379e33fbf0641bf89f36c3c2625a559..f486afe9b7201fb215c3072af4e7daf0cb16d16b 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -706,6 +706,9 @@ impl ShortcutAction for TranscribeAction {
+         // Unregister the cancel shortcut when transcription stops
+         shortcut::unregister_cancel_shortcut(app);
+ 
++        // Enter pressed from here on waits for the text
++        let enter_hold = shortcut::submit::hold_enter(app);
++
+         let stop_time = Instant::now();
+         debug!("TranscribeAction::stop called for binding: {}", binding_id);
+ 
+@@ -900,6 +903,7 @@ impl ShortcutAction for TranscribeAction {
+                                 std::thread::Builder::new()
+                                     .name("paste".into())
+                                     .spawn(move || {
++                                        let _enter_hold = enter_hold;
+                                         if rm_for_paste.was_cancelled_since(cancel_generation) {
+                                             debug!(
+                                                 "Transcription operation cancelled before paste"
+diff --git a/src-tauri/src/clipboard.rs b/src-tauri/src/clipboard.rs
+index 554541dcc75ff55efcc3581aaf38db94077f69b6..6fa73a781a7010edd6828ac4b741e602c4535e5e 100644
+--- a/src-tauri/src/clipboard.rs
++++ b/src-tauri/src/clipboard.rs
+@@ -116,6 +116,7 @@ fn paste_via_clipboard(
+     }
+ 
+     std::thread::sleep(Duration::from_millis(paste_delay_ms));
++    crate::shortcut::submit::paste_begins();
+ 
+     // Capture key injection errors so the original clipboard is restored before
+     // propagating them to the caller.
+@@ -878,6 +879,19 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
+     auto_submit && paste_method != PasteMethod::None
+ }
+ 
++/// Whether to submit after the paste, and with which key: always when the setting
++/// is on, otherwise only if the user already pressed it while waiting.
++fn submit_after_paste(
++    settings: &AppSettings,
++    pressed: Option<AutoSubmitKey>,
++) -> (bool, AutoSubmitKey) {
++    if settings.auto_submit {
++        (true, settings.auto_submit_key)
++    } else {
++        (pressed.is_some(), pressed.unwrap_or_default())
++    }
++}
++
+ /// What [`paste`] did with the text.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum PasteOutcome {
+@@ -939,12 +953,17 @@ fn paste_as_configured(
+         paste_method, paste_delay_ms, paste_delay_after_ms
+     );
+ 
++    // Enter or Cmd+Enter, if the user pressed it before the text was in
++    let mut pressed_key = None;
++
+     // Perform the paste operation
+     match paste_method {
+         PasteMethod::None => {
+             info!("PasteMethod::None selected - skipping paste action");
+         }
+         PasteMethod::Direct => {
++            // Line breaks are typed as Enter, which must not be held back.
++            pressed_key = crate::shortcut::submit::take_pressed_key(&app_handle);
+             paste_direct(
+                 &text,
+                 &app_handle,
+@@ -962,11 +981,9 @@ fn paste_as_configured(
+             if settings.reliable_paste {
+                 // Runs entirely on the main thread, as it requires.
+                 let (text, app) = (text.clone(), app_handle.clone());
+-                let (auto_submit, auto_submit_key, clipboard_handling) = (
+-                    settings.auto_submit,
+-                    settings.auto_submit_key,
+-                    settings.clipboard_handling,
+-                );
++                pressed_key = crate::shortcut::submit::take_pressed_key(&app_handle);
++                let (auto_submit, auto_submit_key) = submit_after_paste(&settings, pressed_key);
++                let clipboard_handling = settings.clipboard_handling;
+                 let reliable_result = with_enigo(&app_handle, move |enigo| {
+                     crate::paste_tx::try_reliable_paste(
+                         &text,
+@@ -1003,9 +1020,11 @@ fn paste_as_configured(
+         }
+     }
+ 
+-    if should_send_auto_submit(settings.auto_submit, paste_method) {
++    let pressed_key =
++        pressed_key.or_else(|| crate::shortcut::submit::take_pressed_key(&app_handle));
++    let (auto_submit, auto_submit_key) = submit_after_paste(&settings, pressed_key);
++    if should_send_auto_submit(auto_submit, paste_method) {
+         std::thread::sleep(Duration::from_millis(50));
+-        let auto_submit_key = settings.auto_submit_key;
+         if let Err(error) = with_enigo(&app_handle, move |enigo| {
+             send_return_key(enigo, auto_submit_key)
+         }) {
+@@ -1121,6 +1140,26 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
+         );
+     }
+ 
++    #[test]
++    fn submits_when_set_or_when_enter_was_pressed_early() {
++        let mut settings = crate::settings::get_default_settings();
++        settings.auto_submit = false;
++        assert!(!submit_after_paste(&settings, None).0);
++        assert_eq!(
++            submit_after_paste(&settings, Some(AutoSubmitKey::CmdEnter)),
++            (true, AutoSubmitKey::CmdEnter)
++        );
++
++        settings.auto_submit = true;
++        settings.auto_submit_key = AutoSubmitKey::CtrlEnter;
++        for pressed in [None, Some(AutoSubmitKey::Enter)] {
++            assert_eq!(
++                submit_after_paste(&settings, pressed),
++                (true, AutoSubmitKey::CtrlEnter)
++            );
++        }
++    }
++
+     #[test]
+     fn auto_submit_requires_setting_enabled() {
+         assert!(!should_send_auto_submit(false, PasteMethod::CtrlV));
 diff --git a/src-tauri/src/engine_supervisor/supervisor.rs b/src-tauri/src/engine_supervisor/supervisor.rs
 index 9fb195368017ff24a3cbffea5dc4cc6312ee76a4..78710744ad41aede61b3073c057bd03715d642ee 100644
 --- a/src-tauri/src/engine_supervisor/supervisor.rs
@@ -892,6 +1020,360 @@ index 148b7fd1f9b26b162cd0753c176e7d82f6346d3d..19edb49fa27b8837c4f3d83fdd57b0e8
      #[cfg(not(target_os = "linux"))]
      #[test]
      fn default_overlay_style_is_live_when_overlay_defaults_on() {
+diff --git a/src-tauri/src/shortcut/handler.rs b/src-tauri/src/shortcut/handler.rs
+index 3365b3fbe534a18fbe8088479fbacdd90d30e66a..dbcccebd2608f6fc278f51db09583c827c718fef 100644
+--- a/src-tauri/src/shortcut/handler.rs
++++ b/src-tauri/src/shortcut/handler.rs
+@@ -32,6 +32,10 @@ pub fn handle_shortcut_event(
+     hotkey_string: &str,
+     is_pressed: bool,
+ ) {
++    if super::submit::handle_event(binding_id, is_pressed) {
++        return;
++    }
++
+     let settings = get_settings(app);
+ 
+     // Transcribe bindings are handled by the coordinator.
+diff --git a/src-tauri/src/shortcut/handy_keys.rs b/src-tauri/src/shortcut/handy_keys.rs
+index 788c252e608562e3be2524fc4f4a7a2488b709e8..f4f0707a95a169b2a4ed1a50ab61e16ed9a545e4 100644
+--- a/src-tauri/src/shortcut/handy_keys.rs
++++ b/src-tauri/src/shortcut/handy_keys.rs
+@@ -120,17 +120,7 @@ impl HandyKeysState {
+         let mut hotkey_to_binding: HashMap<HotkeyId, (String, String)> = HashMap::new(); // (binding_id, hotkey_string)
+ 
+         loop {
+-            // Check for hotkey events (non-blocking)
+-            while let Some(event) = manager.try_recv() {
+-                if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
+-                    debug!(
+-                        "handy-keys event: binding={}, hotkey={}, state={:?}",
+-                        binding_id, hotkey_string, event.state
+-                    );
+-                    let is_pressed = event.state == HotkeyState::Pressed;
+-                    handle_shortcut_event(&app, binding_id, hotkey_string, is_pressed);
+-                }
+-            }
++            Self::dispatch_events(&manager, &app, &hotkey_to_binding);
+ 
+             // Check for commands (non-blocking with timeout)
+             match cmd_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+@@ -153,6 +143,8 @@ impl HandyKeysState {
+                         binding_id,
+                         response,
+                     } => {
++                        // A press that came in just before still counts.
++                        Self::dispatch_events(&manager, &app, &hotkey_to_binding);
+                         let result = Self::do_unregister(
+                             &manager,
+                             &mut binding_to_hotkey,
+@@ -179,6 +171,24 @@ impl HandyKeysState {
+         info!("handy-keys manager thread stopped");
+     }
+ 
++    /// Handle the hotkey events received so far (non-blocking)
++    fn dispatch_events(
++        manager: &HotkeyManager,
++        app: &AppHandle,
++        hotkey_to_binding: &HashMap<HotkeyId, (String, String)>,
++    ) {
++        while let Some(event) = manager.try_recv() {
++            if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
++                debug!(
++                    "handy-keys event: binding={}, hotkey={}, state={:?}",
++                    binding_id, hotkey_string, event.state
++                );
++                let is_pressed = event.state == HotkeyState::Pressed;
++                handle_shortcut_event(app, binding_id, hotkey_string, is_pressed);
++            }
++        }
++    }
++
+     /// Register a hotkey
+     fn do_register(
+         manager: &HotkeyManager,
+diff --git a/src-tauri/src/shortcut/mod.rs b/src-tauri/src/shortcut/mod.rs
+index 9152cd4d1887d3c9675c53aed3e9b2df4acb6145..8015000497023b7267b870a41bc95ccbba2f63e2 100644
+--- a/src-tauri/src/shortcut/mod.rs
++++ b/src-tauri/src/shortcut/mod.rs
+@@ -11,6 +11,7 @@
+ 
+ mod handler;
+ pub mod handy_keys;
++pub mod submit;
+ pub mod tauri_impl;
+ 
+ use log::{debug, error, info, warn};
+diff --git a/src-tauri/src/shortcut/submit.rs b/src-tauri/src/shortcut/submit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1584ac03145a4bf668ef4f591f99b119aeafb672
+--- /dev/null
++++ b/src-tauri/src/shortcut/submit.rs
+@@ -0,0 +1,264 @@
++//! Enter pressed while the text is still on its way.
++//!
++//! From the moment a dictation stops until its text is in, Enter is held back
++//! and remembered. Once the text has been pasted, it is pressed for the user.
++//! If no text arrives, nothing is submitted: an Enter meant for the whole
++//! message must not send half of it.
++//!
++//! Only with handy-keys, which can keep a key from reaching other apps.
++
++use log::{debug, warn};
++use std::sync::{Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++use tauri::AppHandle;
++
++use super::handy_keys;
++use crate::settings::{get_settings, AutoSubmitKey, KeyboardImplementation, ShortcutBinding};
++
++const ENTER: &str = "submit_enter";
++const CMD_ENTER: &str = "submit_cmd_enter";
++const KEYS: [(&str, &str); 2] = [(ENTER, "enter"), (CMD_ENTER, "command+enter")];
++
++/// Enter works normally again after this long, even if the text is still not
++/// there. An Enter pressed before that is still honored when the text arrives.
++const LONGEST_HOLD: Duration = Duration::from_secs(5);
++
++#[derive(Debug)]
++struct Waiting {
++    /// The dictation being waited for, so an older one cannot end a newer wait.
++    dictation: u64,
++    /// Presses still count for this dictation.
++    open: bool,
++    /// Enter should be kept from other apps.
++    holding: bool,
++    pasting: bool,
++    pressed: Option<AutoSubmitKey>,
++}
++
++impl Waiting {
++    const fn new() -> Self {
++        Self {
++            dictation: 0,
++            open: false,
++            holding: false,
++            pasting: false,
++            pressed: None,
++        }
++    }
++
++    fn begin(&mut self) -> u64 {
++        *self = Self {
++            dictation: self.dictation + 1,
++            open: true,
++            holding: true,
++            ..Self::new()
++        };
++        self.dictation
++    }
++
++    fn press(&mut self, binding_id: &str) {
++        if !self.open {
++            return;
++        }
++        // The paste holds Cmd down itself, which turns a plain Enter into Cmd+Enter.
++        self.pressed = Some(if binding_id == CMD_ENTER && !self.pasting {
++            AutoSubmitKey::CmdEnter
++        } else {
++            AutoSubmitKey::Enter
++        });
++    }
++
++    fn stop_holding(&mut self, dictation: u64) {
++        if self.dictation == dictation {
++            self.holding = false;
++        }
++    }
++
++    fn end(&mut self) -> Option<AutoSubmitKey> {
++        self.open = false;
++        self.holding = false;
++        self.pasting = false;
++        self.pressed.take()
++    }
++}
++
++static WAITING: Mutex<Waiting> = Mutex::new(Waiting::new());
++
++/// Whether the keys are registered. The lock also serializes registration. Never
++/// take it while holding `WAITING`: the thread that answers also handles presses.
++static REGISTERED: Mutex<bool> = Mutex::new(false);
++
++fn waiting() -> MutexGuard<'static, Waiting> {
++    WAITING.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Ends the wait when dropped, whichever way the dictation ends.
++pub struct EnterHold {
++    app: AppHandle,
++    dictation: u64,
++}
++
++impl Drop for EnterHold {
++    fn drop(&mut self) {
++        {
++            let mut waiting = waiting();
++            if waiting.dictation != self.dictation {
++                return;
++            }
++            waiting.end();
++        }
++        apply(&self.app);
++    }
++}
++
++/// Hold Enter back from now on. Returns at once: callers must not block on
++/// registering a shortcut.
++pub fn hold_enter(app: &AppHandle) -> EnterHold {
++    let dictation = waiting().begin();
++    let task_app = app.clone();
++    tauri::async_runtime::spawn(async move {
++        apply(&task_app);
++        tokio::time::sleep(LONGEST_HOLD).await;
++        waiting().stop_holding(dictation);
++        apply(&task_app);
++    });
++    EnterHold {
++        app: app.clone(),
++        dictation,
++    }
++}
++
++/// The paste keystroke comes next.
++pub fn paste_begins() {
++    waiting().pasting = true;
++}
++
++/// Let Enter through again and return the key pressed in the meantime. Call it
++/// before sending that key, or it would be held back as well.
++pub fn take_pressed_key(app: &AppHandle) -> Option<AutoSubmitKey> {
++    // Presses count until the keys are let through: up to then no app saw them.
++    waiting().holding = false;
++    apply(app);
++    waiting().end()
++}
++
++/// Handles the events of the held-back keys. Returns false for other bindings.
++pub fn handle_event(binding_id: &str, is_pressed: bool) -> bool {
++    if !KEYS.iter().any(|(id, _)| *id == binding_id) {
++        return false;
++    }
++    if is_pressed {
++        debug!("Enter pressed before the text is in; submitting after the paste");
++        waiting().press(binding_id);
++    }
++    true
++}
++
++fn apply(app: &AppHandle) {
++    let mut registered = REGISTERED.lock().unwrap_or_else(PoisonError::into_inner);
++    // Read under the lock: passes may run in any order, the latest state counts.
++    let wanted = waiting().holding;
++    if *registered == wanted {
++        return;
++    }
++    if wanted && get_settings(app).keyboard_implementation != KeyboardImplementation::HandyKeys {
++        return;
++    }
++    for (id, keys) in KEYS {
++        let binding = ShortcutBinding {
++            id: id.to_string(),
++            name: String::new(),
++            description: String::new(),
++            default_binding: keys.to_string(),
++            current_binding: keys.to_string(),
++        };
++        let result = if wanted {
++            handy_keys::register_shortcut(app, binding)
++        } else {
++            handy_keys::unregister_shortcut(app, binding)
++        };
++        if let Err(e) = result {
++            warn!("Could not change whether {keys} is held back: {e}");
++        }
++    }
++    *registered = wanted;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn enter_before_the_text_is_remembered_once() {
++        let mut waiting = Waiting::new();
++        waiting.begin();
++        waiting.press(ENTER);
++        waiting.press(ENTER);
++        assert_eq!(waiting.end(), Some(AutoSubmitKey::Enter));
++        assert_eq!(waiting.end(), None);
++    }
++
++    #[test]
++    fn nothing_is_submitted_without_enter() {
++        let mut waiting = Waiting::new();
++        waiting.begin();
++        assert!(waiting.holding);
++        assert_eq!(waiting.end(), None);
++        assert!(!waiting.holding);
++    }
++
++    #[test]
++    fn enter_outside_a_dictation_is_ignored() {
++        let mut waiting = Waiting::new();
++        waiting.press(ENTER);
++        assert_eq!(waiting.end(), None);
++    }
++
++    #[test]
++    fn an_enter_does_not_carry_over_to_the_next_dictation() {
++        let mut waiting = Waiting::new();
++        waiting.begin();
++        waiting.press(ENTER);
++        waiting.begin();
++        assert_eq!(waiting.end(), None);
++    }
++
++    #[test]
++    fn cmd_enter_stays_cmd_enter_until_the_paste_holds_cmd() {
++        let mut waiting = Waiting::new();
++        waiting.begin();
++        waiting.press(CMD_ENTER);
++        assert_eq!(waiting.end(), Some(AutoSubmitKey::CmdEnter));
++
++        waiting.begin();
++        waiting.pasting = true;
++        waiting.press(CMD_ENTER);
++        assert_eq!(waiting.end(), Some(AutoSubmitKey::Enter));
++    }
++
++    #[test]
++    fn a_slow_text_frees_enter_but_keeps_the_earlier_press() {
++        let mut waiting = Waiting::new();
++        let dictation = waiting.begin();
++        waiting.press(ENTER);
++        waiting.stop_holding(dictation);
++        assert!(!waiting.holding);
++        assert_eq!(waiting.end(), Some(AutoSubmitKey::Enter));
++    }
++
++    #[test]
++    fn an_old_deadline_leaves_the_next_dictation_alone() {
++        let mut waiting = Waiting::new();
++        let old = waiting.begin();
++        waiting.begin();
++        waiting.stop_holding(old);
++        assert!(waiting.holding);
++    }
++
++    #[test]
++    fn the_held_back_keys_are_valid_shortcuts() {
++        for (_, keys) in KEYS {
++            assert_eq!(handy_keys::validate_shortcut(keys), Ok(()));
++        }
++    }
++}
 diff --git a/src-tauri/src/tray.rs b/src-tauri/src/tray.rs
 index b2b2ccbf2821e780a0b17b1165fea13bf33d0812..d1919e52b672e8028ffd3b6c29ce4a7d4ffbc7f3 100644
 --- a/src-tauri/src/tray.rs

@@ -4,6 +4,9 @@ Taste halten, sprechen, loslassen: Der Text steht dort, wo der Cursor ist. In je
 Die Sprache wird auf dem Mac erkannt, der Ton geht nirgends hin. Ins Internet geht Dicktator nur, um nach einer neuen
 Fassung zu sehen.
 
+Gleich abschicken: nach dem Loslassen sofort Enter drücken. Dicktator merkt es sich und drückt Enter, sobald der Text da ist.
+Kommt kein Text, wird nichts abgeschickt.
+
 Dicktator ist [Handy](https://github.com/cjpais/Handy) mit dem kleinen Sprachmodell
 [tinyasr](https://github.com/dkaraush/tinyasr), eigenem Namen und deutscher Voreinstellung. Mit den Machern von beiden hat
 es nichts zu tun.
